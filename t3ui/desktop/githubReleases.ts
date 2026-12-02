@@ -7,7 +7,7 @@ import type { UpdateChannel } from "../pages/settings/updateTrackSwitch";
 
 /** This fork's own repo (confirmed from `git remote -v` origin), not the upstream pingdotgg/t3code releases page
  * linked from startupRecovery.ts, which is an unrelated "no updater, go reinstall by hand" offer. */
-export const UPDATE_REPO = "jasonkneen/r3code";
+export const UPDATE_REPO = "karthick-kk/r3code";
 export const GITHUB_RELEASES_API = `https://api.github.com/repos/${UPDATE_REPO}/releases`;
 export const GITHUB_RELEASES_PAGE = `https://github.com/${UPDATE_REPO}/releases`;
 

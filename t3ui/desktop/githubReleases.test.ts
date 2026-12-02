@@ -5,9 +5,9 @@ const release = (overrides: Partial<GithubRelease>): GithubRelease => ({
   tag_name: "v1.0.0", html_url: "https://github.com/x/y/releases/tag/v1.0.0", draft: false, prerelease: false, ...overrides,
 });
 
-test("the API and the repo agree on jasonkneen/r3code (the fork's own remote, not the upstream reference)", () => {
-  expect(UPDATE_REPO).toBe("jasonkneen/r3code");
-  expect(GITHUB_RELEASES_API).toBe("https://api.github.com/repos/jasonkneen/r3code/releases");
+test("the API and the repo agree on karthick-kk/r3code (this fork's own remote, not the upstream reference)", () => {
+  expect(UPDATE_REPO).toBe("karthick-kk/r3code");
+  expect(GITHUB_RELEASES_API).toBe("https://api.github.com/repos/karthick-kk/r3code/releases");
 });
 
 test("pickChannelRelease: stable wants the newest non-prerelease, nightly the newest prerelease", () => {
