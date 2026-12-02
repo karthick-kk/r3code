@@ -16,11 +16,13 @@
 #define R3_BOOTSTRAP_TIMEOUT_MS 120000
 #endif
 
+/* The GPUI host embeds its web views with wry on GTK 3 + WebKitGTK 4.1 (the
+   gtk 0.18 / webkit2gtk 2.0.1 crates); these are the sonames it links. */
 #ifndef R3_WEBKIT_SO
-#define R3_WEBKIT_SO "libwebkitgtk-6.0.so.4"
+#define R3_WEBKIT_SO "libwebkit2gtk-4.1.so.0"
 #endif
 #ifndef R3_GTK_SO
-#define R3_GTK_SO "libgtk-4.so.1"
+#define R3_GTK_SO "libgtk-3.so.0"
 #endif
 #ifndef R3_VULKAN_SO
 #define R3_VULKAN_SO "libvulkan.so.1"
@@ -123,14 +125,14 @@ int main(void) {
        system gets an actionable error instead of a host that crashes later. */
     void *webkit = dlopen(R3_WEBKIT_SO, RTLD_LAZY | RTLD_LOCAL);
     if (!webkit) {
-        fprintf(stderr, "Missing WebKitGTK 6.0 runtime (need %s). Install: apt install libwebkitgtk-6.0-4 (Debian/Ubuntu) or pacman -S webkitgtk-6.0 (Arch)\n", R3_WEBKIT_SO);
+        fprintf(stderr, "Missing WebKitGTK 4.1 runtime (need %s). Install: apt install libwebkit2gtk-4.1-0 (Debian/Ubuntu) or pacman -S webkit2gtk-4.1 (Arch)\n", R3_WEBKIT_SO);
         return 1;
     }
     dlclose(webkit);
 
     void *gtk = dlopen(R3_GTK_SO, RTLD_LAZY | RTLD_LOCAL);
     if (!gtk) {
-        fprintf(stderr, "Missing GTK 4 runtime (need %s). Install: apt install libgtk-4-1 (Debian/Ubuntu) or pacman -S gtk4 (Arch)\n", R3_GTK_SO);
+        fprintf(stderr, "Missing GTK 3 runtime (need %s). Install: apt install libgtk-3-0 (Debian/Ubuntu) or pacman -S gtk3 (Arch)\n", R3_GTK_SO);
         return 1;
     }
     dlclose(gtk);

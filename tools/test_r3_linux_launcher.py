@@ -196,8 +196,8 @@ sys.exit(0)
         )
 
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("libwebkitgtk-6.0-4", result.stderr)
-        self.assertIn("webkitgtk-6.0", result.stderr)
+        self.assertIn("libwebkit2gtk-4.1-0", result.stderr)
+        self.assertIn("webkit2gtk-4.1", result.stderr)
         # No bootstrap file and no supervisor activity
         self.assertFalse((self.home / ".t3codegpui" / "bootstrap").exists())
         self.assertFalse((self.home / "supervisor-argv.json").exists())

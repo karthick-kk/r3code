@@ -28,10 +28,14 @@ jobs:
         run: |
           set -eux
           sudo apt-get update
+          # The GPUI host's web view is wry on GTK 3 + WebKitGTK 4.1 (gtk 0.18 /
+          # webkit2gtk 2.0.1), not GTK 4 / WebKitGTK 6.0, so the build needs the
+          # 4.1 and gtk3 dev packages. libwebkit2gtk-4.1-dev pulls in the gtk3,
+          # glib, pango, cairo and libsoup dev deps transitively.
           sudo apt-get install -y --no-install-recommends \
             build-essential clang pkg-config cmake git python3 curl ca-certificates \
             file fuse3 libfuse2 \
-            libwebkitgtk-6.0-dev libgtk-4-dev libvulkan-dev \
+            libgtk-3-dev libwebkit2gtk-4.1-dev libvulkan-dev \
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
             libxkbcommon-dev libwayland-dev libxcb1-dev libfontconfig1-dev
 
