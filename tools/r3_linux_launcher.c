@@ -181,6 +181,12 @@ int main(void) {
     char *const args[] = {host, "--bundle", bundle, "--app-id", "com.example.t3ui",
                           "--window-title", "R3 Code", "--wait-for-ui",
                           "--window-size", "1280x800", NULL};
+    /* The terminal and preview are WebKitGTK web views, which embed only into an
+       X11 window; GPUI picks Wayland over X11 when WAYLAND_DISPLAY is set, and
+       the web view then fails ("WebView needs an X11 window"). When an X server
+       (or XWayland) is reachable, run the host on it so the web views embed.
+       A Wayland-only session without DISPLAY keeps the native Wayland window. */
+    if (getenv("DISPLAY") && *getenv("DISPLAY")) unsetenv("WAYLAND_DISPLAY");
     execv(host, args);
     perror("Could not launch R3 Code");
     return 1;

@@ -9,7 +9,6 @@ export type ScopeState = "unknown" | "granted" | "denied";
 
 const grant = signal<SessionGrantShape | null | undefined>(undefined);
 const overrides = signal<Record<string, ScopeState>>({});
-let started = false;
 
 /** Tests set a scope's answer without a session. */
 export function overrideSessionScope(scope: string, state: ScopeState | null) {
@@ -30,24 +29,30 @@ export function sessionScopeState(scope: string): ScopeState {
 
 export const hasSessionScope = (scope: string) => sessionScopeState(scope) === "granted";
 
-export function startSessionScopes() {
-  if (started) return;
-  started = true;
-  effect(() => {
-    const connected = backendStatus() === "connected";
-    void backendConnectionGeneration();
-    const url = backendUrl();
-    const bearer = backendBearer();
-    if (!connected || !bearer) return;
-    let stale = false;
-    untracked(() => {
-      void fetchSessionGrant(url, bearer).then((value) => {
-        if (!stale) grant.set(value === null ? null : parseSessionGrant(value));
-      }).catch(() => { if (!stale) grant.set(undefined); });
-    });
-    return () => { stale = true; };
+/** Kept for callers that historically started the read lazily; the effect now
+ *  lives at module load (below) so it is owned by the root and never disposed
+ *  when a file surface's component unmounts. */
+export function startSessionScopes() {}
+
+// Read the session grant once per connection, owned by the root (made at module
+// load, like store.ts's probe effect). Created lazily on first render it was
+// owned by that component and disposed when its tab closed — `started` then
+// stayed true, so it was never re-made and the scopes read "unknown" forever
+// (the Files panel stuck on "Checking file access...").
+effect(() => {
+  const connected = backendStatus() === "connected";
+  void backendConnectionGeneration();
+  const url = backendUrl();
+  const bearer = backendBearer();
+  if (!connected || !bearer) return;
+  let stale = false;
+  untracked(() => {
+    void fetchSessionGrant(url, bearer).then((value) => {
+      if (!stale) grant.set(value === null ? null : parseSessionGrant(value));
+    }).catch(() => { if (!stale) grant.set(undefined); });
   });
-}
+  return () => { stale = true; };
+});
 
 export const TERMINAL_READ_SCOPE = "terminal:read";
 export const TERMINAL_OPERATE_SCOPE = "terminal:operate";
