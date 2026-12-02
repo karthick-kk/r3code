@@ -4,6 +4,13 @@ use crate::event_bus::{BusError, EventBus};
 /// Atomically import pending messages and publish their events before a read.
 /// A failed transaction leaves the import pending for the next attempt.
 pub fn ensure_transcript(bus: &EventBus, thread_id: &str) -> Result<(), BusError> {
+    // Only take the exclusive write lock when a transcript is actually pending.
+    // This runs on every thread read; committing an Immediate transaction
+    // unconditionally contended the write lock with a running agent's writes
+    // and failed reads with SQLITE_BUSY when a burst exceeded busy_timeout.
+    if !bus.has_pending_transcript(thread_id)? {
+        return Ok(());
+    }
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     bus.commit(|tx| {
         let events = crate::project_mutation::hydrate_legacy_transcript(tx, thread_id, &now)?;

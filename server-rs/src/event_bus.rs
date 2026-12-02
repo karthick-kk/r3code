@@ -921,6 +921,20 @@ impl EventBus {
         }
         Ok(Some((head, coalesce_thread_events(events))))
     }
+    /// Whether a thread still has a V1 transcript to import. A plain read under
+    /// the shared lock (no write transaction), so `ensure_transcript` can skip
+    /// the exclusive Immediate commit that otherwise every thread read took —
+    /// which under a running agent's write bursts contended the write lock and
+    /// failed the read with SQLITE_BUSY.
+    pub fn has_pending_transcript(&self, thread_id: &str) -> Result<bool, BusError> {
+        let db = self.inner.db.lock().map_err(|_| BusError::Poisoned)?;
+        let pending: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM orchestration_v2_legacy_imports WHERE thread_id=?1 AND transcript_imported_at IS NULL)",
+            [thread_id],
+            |r| r.get(0),
+        )?;
+        Ok(pending)
+    }
     /// Read a thread projection and its per-thread cursor atomically.
     pub fn thread_snapshot(&self, id: &str) -> Result<Option<(i64, serde_json::Value)>, BusError> {
         use rusqlite::OptionalExtension;
