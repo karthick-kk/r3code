@@ -152,8 +152,18 @@ def serve(runtime: Path, data: Path, bootstrap_dir: Path, parent: int, *, timeou
                and key not in {"PORT", "NODE_PATH", "INIT_CWD", "NODE_PACKAGE_MANAGER"}}
         env["T3CODE_HOME"] = str(data)
         env = augment_login_path(env)
+        # Keep the server's stderr (and stdout) instead of discarding it: the
+        # server logs the real cause of a failed request there (e.g.
+        # "[thread-load] getThreadProjection ... failed: <error>"), which was
+        # invisible with stderr=DEVNULL and left generic 500s undebuggable.
+        # Appended, private (0600), under the existing logs directory.
+        logs = data / "logs"
+        logs.mkdir(mode=0o700, exist_ok=True)
+        private_directory(logs)
+        log_fd = private_file(logs / "server.stderr.log", os.O_WRONLY | os.O_CREAT | os.O_APPEND)
+        log_file = os.fdopen(log_fd, "a", buffering=1)
         server = subprocess.Popen([str(runtime), "serve", "--mode", "desktop", "--host", "127.0.0.1", "--port", str(port), "--base-dir", str(data), "--no-browser"],
-                                  cwd=runtime.parent, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                                  cwd=runtime.parent, env=env, stdout=log_file, stderr=log_file, start_new_session=True)
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if server.poll() is not None or not parent_alive(parent):
@@ -187,6 +197,10 @@ def serve(runtime: Path, data: Path, bootstrap_dir: Path, parent: int, *, timeou
             except subprocess.TimeoutExpired:
                 os.killpg(server.pid, signal.SIGKILL)
                 server.wait()
+        try:
+            log_file.close()
+        except NameError:
+            pass
         os.close(lock)
 
 

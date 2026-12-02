@@ -181,12 +181,22 @@ int main(void) {
     char *const args[] = {host, "--bundle", bundle, "--app-id", "com.example.t3ui",
                           "--window-title", "R3 Code", "--wait-for-ui",
                           "--window-size", "1280x800", NULL};
-    /* The terminal and preview are WebKitGTK web views, which embed only into an
-       X11 window; GPUI picks Wayland over X11 when WAYLAND_DISPLAY is set, and
-       the web view then fails ("WebView needs an X11 window"). When an X server
-       (or XWayland) is reachable, run the host on it so the web views embed.
-       A Wayland-only session without DISPLAY keeps the native Wayland window. */
-    if (getenv("DISPLAY") && *getenv("DISPLAY")) unsetenv("WAYLAND_DISPLAY");
+    /* The terminal, preview and browser are WebKitGTK web views, which embed
+       only into an X11 window; GPUI picks Wayland over X11 when WAYLAND_DISPLAY
+       is set, and the web view then fails ("WebView needs an X11 window"). When
+       an X server (or XWayland) is reachable, run the host on it so the web
+       views embed. A Wayland-only session without DISPLAY keeps the native
+       Wayland window. On a Wayland session routing to X11 means Xwayland, whose
+       WebKit DMA-BUF renderer often cannot allocate GBM buffers (pages stay
+       transparent/black); the host docs (native/web.rs) say to set
+       WEBKIT_DISABLE_DMABUF_RENDERER=1 there. Only if the user has not set it. */
+    if (getenv("DISPLAY") && *getenv("DISPLAY")) {
+        const char *session = getenv("XDG_SESSION_TYPE");
+        unsetenv("WAYLAND_DISPLAY");
+        if (session && strcmp(session, "wayland") == 0) {
+            setenv("WEBKIT_DISABLE_DMABUF_RENDERER", "1", 0);
+        }
+    }
     execv(host, args);
     perror("Could not launch R3 Code");
     return 1;
