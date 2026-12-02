@@ -1,0 +1,38 @@
+0026-gpui-webkit-xft-dpi.patch (2026-12-02, built and verified on Linux x86_64).
+
+Applies with `patch -p1` at the root of the patched NSH 0.4.0 host source after patch 0025, in order.
+Folded into production-nsh-v0.4.0.patch (which the build applies); PATCHED_TREE bumped to the resulting tree.
+
+Why: on a Wayland session routed to X11/Xwayland (needed so the terminal, browser and preview WebKitGTK web views
+embed at all), the session's `Xft.dpi` (e.g. 128 for a 1.333x desktop) made GTK report `gtk-xft-dpi` = 128 dpi.
+WebKitGTK renders CSS px at dpi/96 device px, and the web view's zoom (native::web::match_scale = GPUI scale / GDK
+scale) scales on top — so a 13px terminal font drew at 13 * 1.333 * 1.333 device px, ~1.333x larger than the GPUI UI
+text beside it. GTK4 already scales by GDK's integer monitor scale, so the Xft.dpi font-DPI is a double count.
+
+Fix: at GTK init (imp::ensure_gtk), pin `gtk-xft-dpi` to the 96 dpi baseline before any web view is built. A CSS px is
+then one device px and GDK scale + the web view's own zoom alone set the size, matching the GPUI UI. Verified against
+real WebKitGTK 6.0: devicePixelRatio drops from 1.777 (= 1.333 * 1.333) to 1.333 at zoom 1.333, so a 13px font
+renders at 13 * 1.333 device px as the UI does.
+
+diff --git a/crates/gpui/nsh-platform-gpui/src/native/web.rs b/crates/gpui/nsh-platform-gpui/src/native/web.rs
+index 09b70a6..1511c47 100644
+--- a/crates/gpui/nsh-platform-gpui/src/native/web.rs
++++ b/crates/gpui/nsh-platform-gpui/src/native/web.rs
+@@ -941,6 +941,17 @@ mod imp {
+                 // wry downcasts the default GDK display to X11's.
+                 gtk::gdk::set_allowed_backends("x11");
+                 gtk::init().map_err(|e| format!("GTK did not start: {e}"))?;
++                // GTK4 already scales by GDK's integer monitor scale; a session's
++                // `Xft.dpi` (e.g. 128 for 1.333x) makes WebKitGTK render CSS px at
++                // dpi/96 device px as well, double-counting the scale. The web
++                // view's own zoom (native::web::match_scale, GPUI scale / GDK
++                // scale) then lands the page 1.333x too big on such a session.
++                // Pin the font DPI to the 96 baseline so a CSS px is one device px
++                // and GDK scale + zoom alone set the size, matching the GPUI UI.
++                if let Some(settings) = gtk::Settings::default() {
++                    use gtk::prelude::GtkSettingsExt as _;
++                    settings.set_gtk_xft_dpi(96 * 1024);
++                }
+             }
+             GTK.set(true);
+             cx.spawn(async move |cx| {
