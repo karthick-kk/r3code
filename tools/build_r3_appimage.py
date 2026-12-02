@@ -89,6 +89,18 @@ def stage_appdir(
         'exec "$HERE/R3Code" "$@"\n'
     )
     apprun.chmod(0o755)
+    # appimagetool requires a .desktop file at the AppDir root; it derives
+    # the AppImage's app id and icon from it. Name it after the bundle id.
+    (dst / "com.example.t3ui.desktop").write_text(
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        "Name=R3 Code\n"
+        "Comment=Native client for agent-assisted development\n"
+        'Exec=R3Code\n'
+        "Icon=r3-icon\n"
+        "Categories=Development;IDE;\n"
+        "Terminal=false\n"
+    )
     nsh = dst / "nsh"; nsh.mkdir()
     shutil.copy2(ui / "bundle.nshc", nsh / "bundle.nshc")
     shutil.copy2(ui / "app.json", nsh / "app.json")

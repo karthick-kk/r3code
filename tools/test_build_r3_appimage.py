@@ -111,6 +111,10 @@ class TestStageAppDirLayout(unittest.TestCase):
             self.assertTrue((dst / "AppRun").exists(), "AppRun must exist")
             self.assertTrue((dst / "AppRun").stat().st_mode & 0o111, "AppRun must be executable")
             self.assertIn("R3Code", (dst / "AppRun").read_text(), "AppRun must exec the R3Code launcher")
+            # appimagetool requires a .desktop file at the AppDir root.
+            desktop = [p for p in dst.iterdir() if p.suffix == ".desktop"]
+            self.assertTrue(desktop, "a .desktop file must exist at the AppDir root")
+            self.assertIn("Exec=R3Code", desktop[0].read_text())
             self.assertTrue((dst / "nsh" / "bundle.nshc").exists(), "nsh/bundle.nshc must exist")
             self.assertTrue((dst / "nsh" / "app.json").exists(), "nsh/app.json must exist")
             self.assertTrue((dst / "nsh" / "capabilities.json").exists(), "nsh/capabilities.json must exist")
