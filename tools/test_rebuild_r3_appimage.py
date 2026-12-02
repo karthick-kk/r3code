@@ -22,6 +22,28 @@ from unittest.mock import MagicMock, patch
 from tools.rebuild_r3_appimage import APPIMAGE_TOOL_VERSION, pack_appdir
 
 
+def fake_host_run_side_effect(cmd, *args, **kwargs):
+    """Stand-in for subprocess.run across the orchestrator tests.
+
+    The host validation probe (`validate_host`) runs the host binary; a
+    capable host parses R3's startup flags and exits nonzero on the bogus
+    bundle without an "unknown argument" warning. Everything else (cargo,
+    nsh build, clang) reports success; clang actually creates its -o file.
+    """
+    argv = [str(c) for c in cmd] if not isinstance(cmd, str) else [cmd]
+    if "nsh-gpui-host" in argv[0] and "--window-title" in argv:
+        return MagicMock(returncode=1, stderr="cannot read bundle /nonexistent.nshc", stdout="")
+    if any("appimagetool" in a for a in argv):
+        return MagicMock(returncode=1, stderr="appimagetool failure", stdout="")
+    if any(Path(a).name == "clang" for a in argv):
+        for i, arg in enumerate(argv):
+            if arg == "-o" and i + 1 < len(argv):
+                Path(argv[i + 1]).write_bytes(b"linux-launcher-binary")
+                break
+        return MagicMock(returncode=0)
+    return MagicMock(returncode=0)
+
+
 class TestPackAppDir(unittest.TestCase):
     """Verify pack_appdir invokes appimagetool with correct argv."""
 
@@ -72,17 +94,11 @@ class TestRebuildR3AppImage(unittest.TestCase):
             (fake_host_source / ".git/r3-prepared-host").write_text("e626a8dd8f8d8b277b9507cfd5ac74d0e67020f3\n")
 
             def run_side_effect(cmd, *args, **kwargs):
-                argv = [str(c) for c in cmd]
+                result = fake_host_run_side_effect(cmd, *args, **kwargs)
+                argv = [str(c) for c in cmd] if not isinstance(cmd, str) else [cmd]
                 if any("appimagetool" in a for a in argv):
                     raise RuntimeError("appimagetool 1.9.1 not available")
-                # For clang compile, actually create the launcher binary
-                if any("clang" in a for a in argv):
-                    for i, arg in enumerate(argv):
-                        if arg == "-o" and i + 1 < len(argv):
-                            Path(argv[i + 1]).write_bytes(b"linux-launcher-binary")
-                            break
-                    return MagicMock(returncode=0)
-                return MagicMock(returncode=0)
+                return result
 
             mock_subprocess.side_effect = run_side_effect
 
@@ -173,8 +189,7 @@ class TestRebuildR3AppImage(unittest.TestCase):
                 return output_path
 
             with patch("tools.rebuild_r3_appimage.pack_appdir", side_effect=fake_pack_appdir), \
-                 patch("tools.rebuild_r3_appimage.subprocess.run") as mock_run:
-                mock_run.side_effect = lambda *args, **kwargs: MagicMock(returncode=0)
+                 patch("tools.rebuild_r3_appimage.subprocess.run", side_effect=fake_host_run_side_effect):
 
                 from tools.rebuild_r3_appimage import prepare_appimage
                 prepare_appimage(
@@ -240,6 +255,8 @@ class TestRebuildR3AppImage(unittest.TestCase):
 
             python_archive = td / "cpython.tar.gz"
             python_archive.write_bytes(b"fake-gzip")
+
+            mock_subprocess.side_effect = fake_host_run_side_effect
 
             captured = {}
 

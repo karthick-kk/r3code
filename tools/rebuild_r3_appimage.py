@@ -160,11 +160,7 @@ def prepare_appimage(
     if host is None:
         host = host_source / "target/release/nsh-gpui-host"
     host = host.resolve(strict=True)
-    host_bytes = host.read_bytes()
-    if b"--window-title" not in host_bytes or b"--wait-for-ui" not in host_bytes:
-        raise RuntimeError(
-            "The selected host lacks R3's startup options; rebuild the release host before packaging"
-        )
+    validate_host(host)
 
     if build_rust_server:
         if not (RUST_SERVER_WORKSPACE / "Cargo.toml").is_file():
@@ -221,7 +217,12 @@ def prepare_appimage(
         if source_digests:
             identity.update(source_digests)
         if python_metadata:
-            identity.update({"pythonVersion": python_metadata["version"], "pythonArchiveSha256": python_metadata["archiveSha256"]})
+            # Record the same digest the archive was validated against (the nested
+            # linux.x86_64 digest), not the flat darwin archiveSha256.
+            identity.update({
+                "pythonVersion": python_metadata["version"],
+                "pythonArchiveSha256": stage_python_runtime._resolve_archive_sha256(python_metadata),
+            })
 
         build_identity.write_identity(stage / "buildIdentity.ts", identity)
         (stage / "build-identity.json").write_text(json.dumps(identity))
@@ -268,6 +269,28 @@ def prepare_appimage(
             ) from e
         pack_appdir(appdir, output, appimagetool)
         print(f"Prepared {output}")
+
+
+def validate_host(host: Path) -> None:
+    """Check the host recognizes R3's startup options by running it.
+
+    Byte-searching the binary is unreliable: the optimizer splits flag
+    literals into 8-byte immediate compares, so a fully capable host can
+    lack the contiguous `--window-title` string. Instead run it with the
+    flags and a bogus bundle: a capable host parses the flags (no
+    "unknown argument" warning) and fails fast on the missing bundle.
+    """
+    result = subprocess.run(
+        [str(host), "--window-title", "R3 Code", "--wait-for-ui", "--bundle", "/nonexistent.nshc"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    warned = "unknown argument" in result.stderr
+    if result.returncode == 0 or warned:
+        raise RuntimeError(
+            "The selected host lacks R3's startup options; rebuild the release host before packaging"
+        )
 
 
 def main() -> None:
