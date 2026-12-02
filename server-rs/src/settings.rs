@@ -178,6 +178,11 @@ pub(crate) fn validate_settings(value: &Value) -> Result<(), String> {
                 v.as_u64().is_some_and(|n| n > 0) || v.as_str() == Some("unlimited")
             }
             "cloudSpeechCredentials" => v.is_object(),
+            "agentFeedback" => v
+                .get("mode")
+                .and_then(Value::as_str)
+                .is_some_and(|m| ["off", "on-request", "auto"].contains(&m)),
+            "workflowSkippedRunsKept" => v.as_u64().is_some_and(|n| n <= 10_000),
             _ => match defaults.get(key) {
                 Some(Value::Bool(_)) => v.is_boolean(),
                 Some(Value::String(_)) => v.is_string(),

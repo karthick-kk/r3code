@@ -213,6 +213,7 @@ pub fn call(bus: &EventBus, scope: &Scope, args: &Value, now: &str) -> Result<Va
                     text,
                     attachments: None,
                     context: None,
+                    model_selection: None,
                 }
             } else {
                 QueueOp::Cancel

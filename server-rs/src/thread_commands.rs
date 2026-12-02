@@ -71,6 +71,19 @@ pub fn create_thread_with_import(
     now: &str,
     imported: Option<&Value>,
 ) -> Result<CommitResult, ThreadCommitError> {
+    create_thread_with_options(bus, command, event_id, now, imported, false)
+}
+
+/// `title_renamed` marks a title the client chose, so the first message does
+/// not auto-retitle the thread.
+pub fn create_thread_with_options(
+    bus: &EventBus,
+    command: CreateThread<'_>,
+    event_id: &str,
+    now: &str,
+    imported: Option<&Value>,
+    title_renamed: bool,
+) -> Result<CommitResult, ThreadCommitError> {
     bus.commit_with(|tx| {
         if let Some(receipt) = event_store::get_receipt(tx, command.command_id, "thread")? {
             return Ok((CommitResult { receipt, committed: false }, vec![]));
@@ -83,6 +96,7 @@ pub fn create_thread_with_import(
         if exists { return Ok((CommitResult { receipt, committed: false }, vec![])); }
         let provider = command.model_selection.get("instanceId").and_then(Value::as_str).ok_or(ThreadCommitError::InvalidModelSelection)?;
         let mut payload = json!({"createdBy":command.created_by,"creationSource":command.creation_source,"id":command.thread_id,"projectId":command.project_id,"title":command.title,"providerInstanceId":provider,"modelSelection":command.model_selection,"runtimeMode":command.runtime_mode,"interactionMode":command.interaction_mode,"branch":command.branch,"worktreePath":command.worktree_path,"activeProviderThreadId":null,"pullRequests":[],"lineage":{"parentThreadId":null,"relationshipToParent":null,"rootThreadId":command.thread_id},"forkedFrom":null,"createdAt":now,"updatedAt":now,"archivedAt":null,"settledOverride":null,"settledAt":null,"snoozedUntil":null,"snoozedAt":null,"lastVisitedAt":null,"deletedAt":null});
+        if title_renamed { payload["titleRenamed"] = json!(true); }
         if let Some(origin) = command.link_origin {
             payload["linkOrigin"] = origin.clone();
             if let Some(parent) = command.delegated_from { payload["delegatedFrom"] = parent.clone(); }
@@ -109,6 +123,27 @@ pub fn create_thread_with_import(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn client_named_thread_is_marked_title_renamed() {
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        crate::migrations::run_ported_migrations(&mut db).unwrap();
+        let bus = EventBus::new(db, 8);
+        let selection = json!({"instanceId":"codex","model":"gpt"});
+        let source = json!("web");
+        let cmd = |id: &'static str| CreateThread { command_id: id, thread_id: id, project_id: "p", title: "Mine", model_selection: &selection, runtime_mode: "full-access", interaction_mode: "default", branch: None, worktree_path: None, created_by: "user", creation_source: &source, link_origin: None, delegated_from: None };
+        create_thread_with_options(&bus, cmd("a"), "e1", "2026-01-01T00:00:00.000Z", None, true).unwrap();
+        create_thread_with_options(&bus, cmd("b"), "e2", "2026-01-01T00:00:00.000Z", None, false).unwrap();
+        bus.commit(|tx| {
+            let get = |id: &str| -> rusqlite::Result<Value> {
+                let raw: String = tx.query_row("SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id=?1", [id], |r| r.get(0))?;
+                Ok(serde_json::from_str(&raw).unwrap())
+            };
+            assert_eq!(get("a")?["titleRenamed"], true);
+            assert!(get("b")?.get("titleRenamed").is_none());
+            Ok(((), vec![]))
+        }).unwrap();
+    }
+
     #[test]
     fn imported_native_thread_is_created_atomically_and_replays() {
         let mut db = rusqlite::Connection::open_in_memory().unwrap();

@@ -44,6 +44,9 @@ pub fn validate(v: &Value) -> bool {
     }) {
         return false;
     }
+    if !crate::workspace_folders::valid_folder_fields(&Value::Object(v.clone())) {
+        return false;
+    }
     for key in ["pinned", "archived", "autoPull"] {
         if v.get(key).is_some_and(|v| !v.is_boolean()) {
             return false;
@@ -167,13 +170,16 @@ pub(crate) fn dispatch_checked(
         if !event_store::insert_receipt_if_absent(tx,&receipt)? {return Err(rusqlite::Error::InvalidQuery);}
         if receipt.error.is_some(){return Ok((receipt,vec![]));}
         let (title,root,scripts,model,env,auto,favicon,icon,pinned,archived,custom)=row.unwrap();
+        // `trackedFolders` is written as given: callers pass the list built by
+        // `workspace_folders::dispatch_project_update`, which normalizes it against the disk.
         let mut payload=json!({"projectId":project_id,"updatedAt":now});
-        for key in ["title","workspaceRoot","defaultModelSelection","defaultThreadEnvMode","autoPull","faviconPath","projectIcon","scripts"] {if let Some(value)=input.get(key){payload[key]=match value {Value::String(s)=>json!(s.trim()),_=>value.clone()};}}
+        for key in ["title","workspaceRoot","defaultModelSelection","defaultThreadEnvMode","autoPull","faviconPath","projectIcon","scripts","trackedFolders"] {if let Some(value)=input.get(key){payload[key]=match value {Value::String(s)=>json!(s.trim()),_=>value.clone()};}}
         for (key,field,previous) in [("pinned","pinnedAt",pinned.as_ref()),("archived","archivedAt",archived.as_ref())] {if let Some(value)=input.get(key).and_then(Value::as_bool){payload[field]=if value {json!(previous.map(String::as_str).unwrap_or(now))}else{Value::Null};}}
         let choose_str=|key:&str,previous:String|payload.get(key).and_then(Value::as_str).map(str::to_owned).unwrap_or(previous);
         let choose_opt=|key:&str,previous:Option<String>| match payload.get(key){None=>previous,Some(Value::Null)=>None,Some(Value::String(v))=>Some(v.clone()),_=>previous};
         let choose_json=|key:&str,previous:Option<String>|match payload.get(key){None=>previous,Some(Value::Null)=>None,Some(v)=>Some(v.to_string())};
         tx.execute("UPDATE projection_projects SET title=?2,workspace_root=?3,scripts_json=?4,default_model_selection_json=?5,default_thread_env_mode=?6,auto_pull=?7,favicon_path=?8,project_icon_json=?9,pinned_at=?10,archived_at=?11,has_custom_title=?12,updated_at=?13 WHERE project_id=?1",params![project_id,choose_str("title",title),choose_str("workspaceRoot",root),payload.get("scripts").map(Value::to_string).unwrap_or(scripts),choose_json("defaultModelSelection",model),choose_opt("defaultThreadEnvMode",env),payload.get("autoPull").and_then(Value::as_bool).unwrap_or(auto),choose_opt("faviconPath",favicon),choose_json("projectIcon",icon),choose_opt("pinnedAt",pinned),choose_opt("archivedAt",archived),custom||input.get("title").is_some(),now])?;
+        if let Some(folders)=payload.get("trackedFolders"){tx.execute("UPDATE projection_projects SET tracked_folders_json=?2 WHERE project_id=?1",params![project_id,folders.to_string()])?;}
         let event=Event{id:uuid::Uuid::new_v4().to_string(),aggregate_kind:"project".into(),stream_id:project_id.into(),event_type:"project.meta-updated".into(),occurred_at:now.into(),command_id:Some(command_id.into()),causation_event_id:None,correlation_id:Some(command_id.into()),actor_kind:"client".into(),payload,metadata:json!({})};
         let stored=event_store::append(tx,&[event])?;receipt.result_sequence=stored.last().unwrap().sequence;event_store::upsert_receipt(tx,&receipt)?;Ok((receipt,stored))
     })

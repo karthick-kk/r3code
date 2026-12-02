@@ -122,6 +122,7 @@ pub struct AcpSession {
     client_terminal: bool,
     auth_method: Option<String>,
     initialize_meta: Option<Value>,
+    client_info: Value,
     client_capabilities_meta: Option<Value>,
     cancel_meta: Option<Value>,
     cancel_requested: Arc<std::sync::atomic::AtomicBool>,
@@ -196,6 +197,7 @@ impl AcpSession {
             client_terminal: false,
             auth_method: None,
             initialize_meta: None,
+            client_info: json!({"name":"t3-code","version":"0.0.0"}),
             client_capabilities_meta: None,
             cancel_meta: None,
             cancel_requested: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -401,6 +403,15 @@ impl AcpSession {
         Ok(())
     }
 
+    /// The `clientInfo` sent in `initialize`; agents may decide what they serve from it.
+    pub fn set_client_info(&mut self, info: Value) -> Result<(), AcpError> {
+        if self.initialized.is_some() {
+            return Err(AcpError::Protocol("client capabilities already negotiated"));
+        }
+        self.client_info = info;
+        Ok(())
+    }
+
     pub fn set_client_capabilities_meta(&mut self, meta: Value) -> Result<(), AcpError> {
         if self.initialized.is_some() {
             return Err(AcpError::Protocol("client capabilities already negotiated"));
@@ -439,7 +450,8 @@ impl AcpSession {
         if let Some(value) = &self.initialized {
             return Ok(value.clone());
         }
-        let mut params = json!({"protocolVersion":2,"clientCapabilities":{"fs":{"readTextFile":self.client_read,"writeTextFile":self.client_write},"terminal":self.client_terminal,"session":{"notices":{},"compaction":{}}},"clientInfo":{"name":"t3-code","version":"0.0.0"}});
+        let mut params = json!({"protocolVersion":2,"clientCapabilities":{"fs":{"readTextFile":self.client_read,"writeTextFile":self.client_write},"terminal":self.client_terminal,"session":{"notices":{},"compaction":{}}}});
+        params["clientInfo"] = self.client_info.clone();
         if let Some(meta) = &self.initialize_meta {
             params["_meta"] = meta.clone();
         }

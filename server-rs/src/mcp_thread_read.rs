@@ -169,6 +169,21 @@ fn timeline(
     seen.remove(id);
     Ok(rows)
 }
+/// Rows a run fork shows ahead of its own items: the ancestors' history through
+/// each fork point (`inherited`) and the fork marker (`synthetic`), as
+/// `(item, visibility, sourceThreadId)`.
+pub(crate) fn inherited_rows(
+    db: &Connection,
+    id: &str,
+    thread: &Value,
+) -> Result<Vec<(Value, &'static str, String)>, String> {
+    let mut seen = std::collections::HashSet::new();
+    Ok(timeline(db, id, thread, &mut seen, false)?
+        .into_iter()
+        .filter(|row| row.visibility != "local")
+        .map(|row| (row.item, row.visibility, row.source))
+        .collect())
+}
 /// `caller_is_thread` selects newest-first cursorless paging for provider credentials.
 /// Callers must authenticate before invoking this function; reads are not fenced by ownership.
 pub fn call(

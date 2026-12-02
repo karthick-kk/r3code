@@ -322,6 +322,113 @@ fn ref_name(name: &str) -> Result<&str, RpcFailure> {
     }
 }
 
+/// Create a worktree for `reference` (or a new branch `new_ref` from it) at an exact path.
+/// Shared by `vcs.createWorktree` and task folders, which place worktrees themselves.
+pub(crate) fn create_worktree_at(
+    cwd: &str,
+    reference: &str,
+    new_ref: Option<&str>,
+    base_ref: Option<&str>,
+    path: &Path,
+    submodules: Option<&str>,
+) -> Result<(), RpcFailure> {
+    let target = new_ref.unwrap_or(reference);
+    let path_str = path.to_str().ok_or_else(invalid)?;
+    let sparse_patterns = read_sparse_patterns(cwd, reference)?;
+    if let Some(branch) = new_ref {
+        git(
+            cwd,
+            "GitVcsDriver.createWorktree.createBranch",
+            &["branch", "--", branch, reference],
+        )?;
+    }
+    let workers = git(
+        cwd,
+        "GitVcsDriver.createWorktree",
+        &["config", "--get", "checkout.workers"],
+    )
+    .unwrap_or_else(|_| "0".into());
+    let checkout_workers = format!("checkout.workers={}", workers.trim());
+    let mut add_args = vec!["-c", &checkout_workers, "worktree", "add"];
+    if sparse_patterns.is_some() {
+        add_args.push("--no-checkout");
+    }
+    add_args.extend(["--", path_str, target]);
+    git(cwd, "GitVcsDriver.createWorktree", &add_args)?;
+    if let Some(ref patterns) = sparse_patterns {
+        apply_sparse_checkout(cwd, &path, patterns)?;
+    }
+    // Submodule and base metadata failures do not invalidate a completed checkout.
+    initialize_submodules(&path, submodules);
+    if let (Some(branch), Some(base)) = (new_ref, base_ref) {
+        let remotes =
+            git(cwd, "GitVcsDriver.resolveBranchName", &["remote"]).unwrap_or_default();
+        let mut names: Vec<_> = remotes.lines().collect();
+        names.sort_by_key(|name| std::cmp::Reverse(name.len()));
+        let resolved = git(
+            cwd,
+            "GitVcsDriver.resolveBranchName.resolveRef",
+            &[
+                "rev-parse",
+                "--symbolic-full-name",
+                "--verify",
+                "--end-of-options",
+                base,
+            ],
+        )
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .or_else(|| {
+            let primary = names
+                .iter()
+                .copied()
+                .find(|n| *n == "origin")
+                .or_else(|| names.first().copied())?;
+            let remote_ref = format!("refs/remotes/{primary}/{base}");
+            git(
+                cwd,
+                "GitVcsDriver.resolveBranchName",
+                &["show-ref", "--verify", "--quiet", &remote_ref],
+            )
+            .ok()
+            .map(|_| remote_ref)
+        });
+        if let Some(resolved) = resolved {
+            let branch_name = resolved.strip_prefix("refs/heads/").or_else(|| {
+                let remote = resolved.strip_prefix("refs/remotes/")?;
+                names
+                    .iter()
+                    .find_map(|name| remote.strip_prefix(&format!("{name}/")))
+            });
+            if let Some(name) = branch_name {
+                let _ = git(
+                    cwd,
+                    "GitVcsDriver.createWorktree",
+                    &[
+                        "config",
+                        "--",
+                        &format!("branch.{branch}.t3-merge-base"),
+                        name,
+                    ],
+                );
+                if resolved.starts_with("refs/remotes/") {
+                    let _ = git(
+                        cwd,
+                        "GitVcsDriver.createWorktree",
+                        &[
+                            "config",
+                            "--",
+                            &format!("branch.{branch}.t3-merge-base-ref"),
+                            &resolved,
+                        ],
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn dispatch(
     tag: &str,
     v: &Value,
@@ -378,98 +485,7 @@ pub fn dispatch(
             suffix += 1;
         }
         let path_str = path.to_str().ok_or_else(invalid)?;
-        let sparse_patterns = read_sparse_patterns(cwd, reference)?;
-        if let Some(branch) = new_ref {
-            git(
-                cwd,
-                "GitVcsDriver.createWorktree.createBranch",
-                &["branch", "--", branch, reference],
-            )?;
-        }
-        let workers = git(
-            cwd,
-            "GitVcsDriver.createWorktree",
-            &["config", "--get", "checkout.workers"],
-        )
-        .unwrap_or_else(|_| "0".into());
-        let checkout_workers = format!("checkout.workers={}", workers.trim());
-        let mut add_args = vec!["-c", &checkout_workers, "worktree", "add"];
-        if sparse_patterns.is_some() {
-            add_args.push("--no-checkout");
-        }
-        add_args.extend(["--", path_str, target]);
-        git(cwd, "GitVcsDriver.createWorktree", &add_args)?;
-        if let Some(ref patterns) = sparse_patterns {
-            apply_sparse_checkout(cwd, &path, patterns)?;
-        }
-        // Submodule and base metadata failures do not invalidate a completed checkout.
-        initialize_submodules(&path, submodules);
-        if let (Some(branch), Some(base)) = (new_ref, base_ref) {
-            let remotes =
-                git(cwd, "GitVcsDriver.resolveBranchName", &["remote"]).unwrap_or_default();
-            let mut names: Vec<_> = remotes.lines().collect();
-            names.sort_by_key(|name| std::cmp::Reverse(name.len()));
-            let resolved = git(
-                cwd,
-                "GitVcsDriver.resolveBranchName.resolveRef",
-                &[
-                    "rev-parse",
-                    "--symbolic-full-name",
-                    "--verify",
-                    "--end-of-options",
-                    base,
-                ],
-            )
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .or_else(|| {
-                let primary = names
-                    .iter()
-                    .copied()
-                    .find(|n| *n == "origin")
-                    .or_else(|| names.first().copied())?;
-                let remote_ref = format!("refs/remotes/{primary}/{base}");
-                git(
-                    cwd,
-                    "GitVcsDriver.resolveBranchName",
-                    &["show-ref", "--verify", "--quiet", &remote_ref],
-                )
-                .ok()
-                .map(|_| remote_ref)
-            });
-            if let Some(resolved) = resolved {
-                let branch_name = resolved.strip_prefix("refs/heads/").or_else(|| {
-                    let remote = resolved.strip_prefix("refs/remotes/")?;
-                    names
-                        .iter()
-                        .find_map(|name| remote.strip_prefix(&format!("{name}/")))
-                });
-                if let Some(name) = branch_name {
-                    let _ = git(
-                        cwd,
-                        "GitVcsDriver.createWorktree",
-                        &[
-                            "config",
-                            "--",
-                            &format!("branch.{branch}.t3-merge-base"),
-                            name,
-                        ],
-                    );
-                    if resolved.starts_with("refs/remotes/") {
-                        let _ = git(
-                            cwd,
-                            "GitVcsDriver.createWorktree",
-                            &[
-                                "config",
-                                "--",
-                                &format!("branch.{branch}.t3-merge-base-ref"),
-                                &resolved,
-                            ],
-                        );
-                    }
-                }
-            }
-        }
+        create_worktree_at(cwd, reference, new_ref, base_ref, &path, submodules)?;
         Ok(json!({"worktree":{"path":path_str,"refName":target}}))
     } else {
         let path = field(v, "path")?;

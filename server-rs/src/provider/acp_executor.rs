@@ -465,6 +465,51 @@ fn link_antigravity_user_config(profile: &Path) {
     }
 }
 
+/// How T3 Code identifies itself to agy, which decides from it which editors it serves.
+pub(crate) fn antigravity_client_info() -> Value {
+    json!({"name":"t3-code","title":"T3 Code","version":super::claude_capabilities::MANIFEST_T3_CODE_VERSION})
+}
+
+/// The first agy release that serves any ACP client; older ones serve only allowlisted editors.
+const ANTIGRAVITY_OPEN_CLIENT_RELEASE: (u64, u64, u64) = (1, 5, 1);
+
+/// Why this agy runtime must not run: a manifest-broken version, or one that only serves
+/// allowlisted editors. Unparseable versions are allowed, as upstream does.
+fn antigravity_runtime_refusal(version: &str, settings_path: Option<&Path>) -> Option<String> {
+    let advisory = super::claude_capabilities::check_compatibility(
+        "antigravity",
+        Some(version),
+        settings_path.and_then(Path::parent),
+    );
+    if let Some(detail) =
+        super::claude_capabilities::broken_runtime_detail("Antigravity", version, advisory.as_ref(), None)
+    {
+        return Some(detail);
+    }
+    let trimmed = version.trim();
+    let bare = trimmed
+        .strip_prefix("agy_acp_server_")
+        .or_else(|| trimmed.strip_prefix('v'))
+        .unwrap_or(trimmed);
+    let mut parts = bare.splitn(3, '.').map(|part| {
+        part.chars()
+            .take_while(char::is_ascii_digit)
+            .collect::<String>()
+            .parse::<u64>()
+            .ok()
+    });
+    let (Some(Some(major)), Some(Some(minor)), Some(Some(patch))) = (parts.next(), parts.next(), parts.next()) else {
+        return None;
+    };
+    if (major, minor, patch) >= ANTIGRAVITY_OPEN_CLIENT_RELEASE {
+        return None;
+    }
+    let (a, b, c) = ANTIGRAVITY_OPEN_CLIENT_RELEASE;
+    Some(format!(
+        "Antigravity {trimmed} only serves allowlisted editors. Update Antigravity to {a}.{b}.{c} or newer, then retry."
+    ))
+}
+
 fn launch(
     settings: &Value,
     instance: &str,
@@ -649,7 +694,8 @@ fn launch(
         ];
         env.insert("GEMINI_HOME".into(), profile.to_string_lossy().into_owned());
         env.insert("AGY_ACP_FORCE_FILE_STORAGE".into(), "1".into());
-        env.insert("AGY_CLI_DISABLE_AUTO_UPDATE".into(), "1".into());
+        // agy only honours "true"; with "1" the CLI keeps self-updating.
+        env.insert("AGY_CLI_DISABLE_AUTO_UPDATE".into(), "true".into());
         env.insert("PYTHONUNBUFFERED".into(), "1".into());
         env.insert("ELECTRON_RUN_AS_NODE".into(), "1".into());
         if config["authMethod"].as_str().unwrap_or("oauth-personal") == "oauth-personal" {
@@ -1161,21 +1207,14 @@ fn start(
             }
         };
         if driver == "antigravity" {
+            session
+                .set_client_info(antigravity_client_info())
+                .map_err(|e| e.to_string())?;
             let pre_init = session
                 .initialize(Duration::from_secs(30), &mut reject)
                 .map_err(|e| e.to_string())?;
             if let Some(version) = pre_init["agentInfo"]["version"].as_str() {
-                let advisory = super::claude_capabilities::check_compatibility(
-                    "antigravity",
-                    Some(version),
-                    settings_path.and_then(Path::parent),
-                );
-                if let Some(detail) = super::claude_capabilities::broken_runtime_detail(
-                    "Antigravity",
-                    version,
-                    advisory.as_ref(),
-                    None,
-                ) {
+                if let Some(detail) = antigravity_runtime_refusal(version, settings_path) {
                     return Err(detail);
                 }
             }
@@ -1193,17 +1232,7 @@ fn start(
             .map_err(|e| e.to_string())?;
         if driver == "antigravity" {
             if let Some(version) = init["agentInfo"]["version"].as_str() {
-                let advisory = super::claude_capabilities::check_compatibility(
-                    "antigravity",
-                    Some(version),
-                    settings_path.and_then(Path::parent),
-                );
-                if let Some(detail) = super::claude_capabilities::broken_runtime_detail(
-                    "Antigravity",
-                    version,
-                    advisory.as_ref(),
-                    None,
-                ) {
+                if let Some(detail) = antigravity_runtime_refusal(version, settings_path) {
                     return Err(detail);
                 }
             }
@@ -2750,6 +2779,22 @@ fn idle_grok(
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn antigravity_refuses_runtimes_that_only_serve_allowlisted_editors() {
+        let refused = antigravity_runtime_refusal("agy_acp_server_1.5.0", None).unwrap();
+        assert!(refused.contains("only serves allowlisted editors"), "{refused}");
+        assert!(refused.contains("1.5.1"));
+        assert!(antigravity_runtime_refusal("1.5.1", None).is_none());
+        assert!(antigravity_runtime_refusal("v1.5.12-beta", None).is_none());
+        assert!(antigravity_runtime_refusal("unknown", None).is_none());
+        // A manifest-broken version keeps the manifest's message.
+        assert!(antigravity_runtime_refusal("1.4.5", None).unwrap().contains("does not work"));
+        assert_eq!(
+            antigravity_client_info(),
+            json!({"name":"t3-code","title":"T3 Code","version":"0.1.13"})
+        );
+    }
 
     #[test]
     fn copilot_tool_identity_overrides_flattened_acp_title() {

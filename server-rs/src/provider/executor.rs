@@ -2737,7 +2737,7 @@ for line in sys.stdin:
         tx.execute("UPDATE orchestration_v2_projection_runs SET status='completed',payload_json=json_set(payload_json,'$.userMessageId','m') WHERE run_id='r1'", []).unwrap();
         tx.execute("INSERT INTO orchestration_v2_projection_messages(message_id,thread_id,role,streaming,created_at,updated_at,payload_json) VALUES('m','t','user',0,'now','now',?1)", [json!({"text":"/goal\npause","attachments":[]}).to_string()]).unwrap();
         assert_eq!(pending_handoffs(&tx, Some("new"), "r2").unwrap(), vec![handoff.clone()]);
-        tx.execute("UPDATE orchestration_v2_projection_messages SET payload_json=json_set(payload_json,'$.attachments',json('[{}]')) WHERE message_id='m'", []).unwrap();
+        tx.execute("UPDATE orchestration_v2_projection_messages SET payload_json=json_set(payload_json,'$.text','/src/a.ts')  WHERE message_id='m'", []).unwrap();
         assert!(pending_handoffs(&tx, Some("new"), "r2").unwrap().is_empty());
         tx.execute("UPDATE orchestration_v2_projection_context_handoffs SET payload_json=json_set(payload_json,'$.delivery',json(?1)) WHERE context_handoff_id='side'", [json!({"status":"inline","nativeThreadId":"old-native"}).to_string()]).unwrap();
         assert!(pending_handoffs(&tx, Some("new"), "r2").unwrap().is_empty());

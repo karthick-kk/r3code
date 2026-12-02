@@ -16,6 +16,9 @@
   "fastWorktreeCheckout": false,
   "previousWorktreesDirectories": [],
   "responseStreamingMode": "paragraph",
+  "agentFeedback": {
+    "mode": "off"
+  },
   "enableProviderUpdateChecks": true,
   "continueThreadsAfterServerUpdate": true,
   "keepAwakeWhileAgentsWork": true,
@@ -80,6 +83,8 @@
   "hideTaggedThreads": false,
   "guestSharingEnabled": false,
   "linkedEnvironmentsEnabled": false,
+  "workflowsEnabled": false,
+  "workflowSkippedRunsKept": 500,
   "promptSuggestionsEnabled": false,
   "sidebarAutoSettleKeepPullRequests": false,
   "sidebarAutoSettleOnMerge": true,

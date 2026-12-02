@@ -15,8 +15,6 @@ const CODEX_BASE: &str = "https://chatgpt.com/backend-api/wham";
 const CREDIT_URL: &str = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits";
 const GROK_USAGE_URL: &str = "https://api.x.ai/v1/usage";
 const GROK_CLI_VERSION: &str = "1.0.77";
-const ANTIGRAVITY_SUMMARY_URL: &str =
-    "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary";
 
 const CREDIT_REDEEM_NAMESPACE: [u8; 16] = [
     0x6f, 0x1c, 0x2a, 0x9e, 0x2d, 0x4b, 0x4c, 0x1e, 0x9a, 0x7f, 0x3b, 0x8d, 0x5e, 0x0c, 0x1a, 0x42,
@@ -130,7 +128,10 @@ impl UsageLimitSources {
         let config = settings
             .get("usageLimitSources")
             .and_then(|s| s.get(source_id))
-            .filter(|cfg| cfg.get("enabled") == Some(&Value::Bool(true)))
+            .filter(|cfg| {
+                cfg.get("enabled") == Some(&Value::Bool(true))
+                    && cfg.get("kind").and_then(Value::as_str) != Some("http")
+            })
             .ok_or_else(|| source_error("The usage limit source is missing or disabled."))?;
 
         let hub_url = config
@@ -458,12 +459,90 @@ fn keep_last_good_readings(previous: &Value, next: &mut Value) {
     }
 }
 
+const HTTP_QUOTA_MAX_BYTES: usize = 1024 * 1024;
+
+/// Validate a `{version:1,accounts:[...]}` quota document, keeping only the
+/// contract fields. Any malformed entry rejects the whole document.
+fn parse_http_quota(doc: &Value) -> Option<Value> {
+    let text = |v: &Value| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+    if doc.get("version") != Some(&json!(1)) {
+        return None;
+    }
+    let mut accounts = Vec::new();
+    for account in doc.get("accounts")?.as_array()? {
+        let mut windows = Vec::new();
+        for window in account.get("windows")?.as_array()? {
+            let used = window.get("usedPercent")?.as_f64().filter(|n| (0.0..=100.0).contains(n))?;
+            let kind = window.get("kind")?.as_str().filter(|k| matches!(*k, "session" | "weekly" | "monthly" | "other"))?;
+            let mut out = json!({"id":text(window.get("id")?)?,"kind":kind,"label":text(window.get("label")?)?,"usedPercent":used});
+            if let Some(resets) = window.get("resetsAt").filter(|v| !v.is_null()) {
+                let resets = resets.as_str()?;
+                DateTime::parse_from_rfc3339(resets).ok()?;
+                out["resetsAt"] = json!(resets);
+            }
+            windows.push(out);
+        }
+        let mut out = json!({"id":text(account.get("id")?)?,"label":text(account.get("label")?)?,"windows":windows});
+        if let Some(instance) = account.get("providerInstanceId").filter(|v| !v.is_null()) {
+            out["providerInstanceId"] = json!(text(instance)?);
+        }
+        accounts.push(out);
+    }
+    Some(Value::Array(accounts))
+}
+
+async fn read_http_quota_source(mut base: Value, url: &str, token: &str, config: &Value) -> Value {
+    let valid_url = Url::parse(url)
+        .ok()
+        .filter(|u| matches!(u.scheme(), "http" | "https") && u.username().is_empty() && u.password().is_none());
+    let Some(valid_url) = valid_url else {
+        base["error"] = json!("Invalid HTTP quota source URL.");
+        return base;
+    };
+    if token.is_empty() && config.get("managementKey").is_some_and(Value::is_object) {
+        base["error"] = json!("Could not resolve the quota source token.");
+        return base;
+    }
+    // A redirect would send the token somewhere the user did not configure.
+    let Ok(client) = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(10))
+        .user_agent("t3code-server")
+        .build()
+    else {
+        base["error"] = json!("Could not read the HTTP quota source.");
+        return base;
+    };
+    let mut request = client.get(valid_url).header("Accept", "application/json");
+    if !token.is_empty() {
+        request = request.bearer_auth(token);
+    }
+    let read = async {
+        let mut response = request.send().await.ok()?.error_for_status().ok()?;
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.ok()? {
+            body.extend_from_slice(&chunk);
+            if body.len() > HTTP_QUOTA_MAX_BYTES {
+                return None;
+            }
+        }
+        parse_http_quota(&serde_json::from_slice::<Value>(&body).ok()?)
+    }
+    .await;
+    match read {
+        Some(accounts) => base["quotaAccounts"] = accounts,
+        None => base["error"] = json!("Could not read the HTTP quota source."),
+    }
+    base
+}
+
 async fn read_source(http: &reqwest::Client, settings: &Value, id: &str, config: &Value) -> Value {
     let checked_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let kind = config
         .get("kind")
         .and_then(Value::as_str)
-        .unwrap_or("cliproxyapi");
+        // The contract's literals are "cliproxy" and "http"; clients reject anything else.
+        .unwrap_or("cliproxy");
     let label = source_label(id, config);
     let hub_url = config.get("url").and_then(Value::as_str).unwrap_or("");
     let origin = Url::parse(hub_url)
@@ -478,11 +557,15 @@ async fn read_source(http: &reqwest::Client, settings: &Value, id: &str, config:
         "checkedAt": checked_at,
         "accounts": [],
     });
-    if let Some(orig) = origin {
+    // An HTTP quota source is a plain document, not a hub that serves agents.
+    if let (Some(orig), false) = (origin, kind == "http") {
         base["origin"] = Value::String(orig);
     }
 
     let management_key = resolve_management_key(settings, config).await;
+    if kind == "http" {
+        return read_http_quota_source(base, hub_url, &management_key, config).await;
+    }
     if management_key.is_empty() {
         base["error"] = Value::String(missing_management_key(config));
         return base;
@@ -509,7 +592,9 @@ async fn read_source(http: &reqwest::Client, settings: &Value, id: &str, config:
         let Some(provider) = account.get("provider").and_then(Value::as_str) else {
             continue;
         };
-        if !matches!(provider, "codex" | "claude" | "xai" | "antigravity") {
+        // Antigravity accounts are skipped: their quota is only readable through Google's
+        // internal API with the account's OAuth token, which Antigravity's terms forbid.
+        if !matches!(provider, "codex" | "claude" | "xai") {
             continue;
         }
         accounts.push(read_account(http, hub_url, &management_key, &account, provider).await);
@@ -614,7 +699,6 @@ async fn read_account(
         "codex" => "codex",
         "claude" => "claudeAgent",
         "xai" => "grok",
-        "antigravity" => "antigravity",
         _ => provider,
     };
 
@@ -846,46 +930,6 @@ async fn read_account(
             }
             out.insert("usageLimits".into(), fallback_limits());
         }
-        "antigravity" => {
-            if let Some(project) = account
-                .get("project_id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                let headers = json!({
-                    "Authorization": "Bearer $TOKEN$",
-                    "Content-Type": "application/json",
-                    "User-Agent": format!("antigravity/{} {}", std::env::consts::OS, std::env::consts::ARCH),
-                });
-                if let Ok(body) = api_call(
-                    http,
-                    hub_url,
-                    management_key,
-                    auth_index,
-                    "POST",
-                    ANTIGRAVITY_SUMMARY_URL,
-                    &headers,
-                    Some(&json!({ "project": project })),
-                )
-                .await
-                {
-                    if let Ok(summary) = serde_json::from_str::<Value>(&body) {
-                        let windows = summary
-                            .get("windows")
-                            .and_then(Value::as_array)
-                            .cloned()
-                            .unwrap_or_default();
-                        out.insert(
-                            "usageLimits".into(),
-                            json!({ "checkedAt": checked_at, "windows": windows }),
-                        );
-                        return Value::Object(out);
-                    }
-                }
-            }
-            out.insert("usageLimits".into(), fallback_limits());
-        }
         _ => {
             out.insert("usageLimits".into(), fallback_limits());
         }
@@ -1007,7 +1051,7 @@ mod tests {
             .update(&json!({
                 "usageLimitSources": {
                     "hub-1": {
-                        "kind": "cliproxyapi",
+                        "kind": "cliproxy",
                         "label": "Team Hub",
                         "url": format!("http://{addr}"),
                         "enabled": true,
@@ -1034,6 +1078,50 @@ mod tests {
         let _ = std::fs::remove_dir_all(settings_path.parent().unwrap());
     }
 
+    #[test]
+    fn http_quota_document_is_validated_and_trimmed() {
+        let doc = json!({"version":1,"accounts":[{"id":" a ","label":"Pool","extra":1,"windows":[{"id":"w","kind":"weekly","label":"Weekly","usedPercent":12.5,"resetsAt":"2030-01-01T00:00:00Z","x":1}]}]});
+        let parsed = parse_http_quota(&doc).unwrap();
+        assert_eq!(parsed[0]["id"], "a");
+        assert!(parsed[0].get("extra").is_none());
+        assert!(parsed[0]["windows"][0].get("x").is_none());
+        for bad in [
+            json!({"version":2,"accounts":[]}),
+            json!({"version":1}),
+            json!({"version":1,"accounts":[{"id":"a","label":"","windows":[]}]}),
+            json!({"version":1,"accounts":[{"id":"a","label":"l","windows":[{"id":"w","kind":"daily","label":"l","usedPercent":1}]}]}),
+            json!({"version":1,"accounts":[{"id":"a","label":"l","windows":[{"id":"w","kind":"other","label":"l","usedPercent":101}]}]}),
+        ] {
+            assert!(parse_http_quota(&bad).is_none(), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn http_source_reads_quota_document_with_bearer_token() {
+        let app = Router::new().route(
+            "/quota",
+            get(|headers: axum::http::HeaderMap| async move {
+                if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some("Bearer tok") {
+                    return (axum::http::StatusCode::UNAUTHORIZED, Json(json!({})));
+                }
+                (axum::http::StatusCode::OK, Json(json!({"version":1,"accounts":[{"id":"a","label":"Pool","windows":[{"id":"w","kind":"session","label":"5h","usedPercent":40}]}]})))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        let http = reqwest::Client::new();
+        let config = |key: &str| json!({"kind":"http","url":format!("http://{addr}/quota"),"managementKey":key,"enabled":true});
+        let ok = read_source(&http, &json!({}), "q", &config("tok")).await;
+        assert_eq!(ok["kind"], "http");
+        assert!(ok.get("origin").is_none());
+        assert_eq!(ok["quotaAccounts"][0]["windows"][0]["usedPercent"], 40.0);
+        assert_eq!(ok["accounts"], json!([]));
+        let denied = read_source(&http, &json!({}), "q", &config("wrong")).await;
+        assert_eq!(denied["error"], "Could not read the HTTP quota source.");
+        assert!(denied.get("quotaAccounts").is_none());
+    }
+
     #[tokio::test]
     async fn refresh_reports_missing_management_key_without_http_call() {
         let settings_path = temp_settings_path();
@@ -1042,7 +1130,7 @@ mod tests {
             .update(&json!({
                 "usageLimitSources": {
                     "hub-empty": {
-                        "kind": "cliproxyapi",
+                        "kind": "cliproxy",
                         "url": "http://127.0.0.1:1",
                         "enabled": true,
                         "managementKey": ""

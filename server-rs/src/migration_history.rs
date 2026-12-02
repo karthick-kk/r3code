@@ -104,6 +104,23 @@ pub const MANIFEST: &[(i64, &str)] = &[
     (100, "TurnStartReadIndexes"),
     (101, "DelegatedTaskReadIndexes"),
     (102, "ThreadItemCounts"),
+    (103, "IssueTrackerAdditionalScopes"),
+    (104, "ProjectionProjectsTrackedFolders"),
+    (105, "TaskFolders"),
+    (106, "WorktreePathKeyIndex"),
+    (107, "DeferredSlashCommandIndex"),
+    (108, "AgentFeedback"),
+    (109, "IssueTrackerAccounts"),
+    (110, "Workflows"),
+    (111, "SupersededRunAttemptIndex"),
+    (112, "LayoutCommandApprovals"),
+    (113, "WorkflowSkippedRuns"),
+    (114, "WorkflowRunIndexes"),
+    (115, "WorkflowRunTags"),
+    (116, "ForkHistoryMembership"),
+    (117, "WorkflowMailSender"),
+    (118, "WorkflowPools"),
+    (119, "WorkflowRunSubject"),
 ];
 
 /// Report V2 migrations that an id-only migrator would silently skip.
@@ -134,7 +151,7 @@ pub fn skipped_v2(recorded: &[(i64, String)], through: Option<i64>) -> Vec<Strin
 }
 
 pub fn has_pending(recorded: &[(i64, String)]) -> bool {
-    recorded.iter().map(|(id, _)| *id).max().unwrap_or(0) < 102
+    recorded.iter().map(|(id, _)| *id).max().unwrap_or(0) < 119
         || recorded
             .iter()
             .any(|(id, name)| (*id == 53 || *id == 54) && name == "OrchestrationV2")

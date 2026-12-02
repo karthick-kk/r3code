@@ -53,7 +53,19 @@ struct Session {
     has_running_subprocess: bool,
     child_command: Option<String>,
     input_count: u64,
+    paste: Option<Paste>,
 }
+/// A chunked paste in flight. Tracked so an abort or an idle sender can close
+/// the bracket on the PTY that received the start marker.
+struct Paste {
+    owner: String,
+    bracketed: bool,
+    last_write: std::time::Instant,
+    trailing: String,
+}
+const PASTE_START: &str = "\u{1b}[200~";
+const PASTE_END: &str = "\u{1b}[201~";
+const PASTE_IDLE: std::time::Duration = std::time::Duration::from_secs(15);
 #[derive(Default)]
 struct Viewer {
     streams: usize,
@@ -514,13 +526,22 @@ fn poll_subprocesses(weak: std::sync::Weak<TerminalManager>) {
         delay = poll_delay(failures, elapsed);
     }
 }
+/// Bound the unfinished sequence replayed to a viewer so it cannot push
+/// history out of the client's budget.
+fn pending_replay(held: &str) -> String {
+    const MAX: usize = 4096;
+    if held.chars().count() <= MAX {
+        return held.to_owned();
+    }
+    held.chars().take(2).collect()
+}
 fn snapshot(k: &Key, s: &Session) -> Value {
-    json!({"threadId":k.0,"terminalId":k.1,"cwd":s.cwd,"worktreePath":s.worktree,"status":s.status,"pid":s.pid,"history":s.history,"exitCode":s.exit_code,"exitSignal":s.exit_signal,"label":wire_label(k,s),"updatedAt":s.updated,"sequence":s.sequence,"cols":s.cols,"rows":s.rows})
+    json!({"threadId":k.0,"terminalId":k.1,"cwd":s.cwd,"worktreePath":s.worktree,"status":s.status,"pid":s.pid,"history":s.history,"exitCode":s.exit_code,"exitSignal":s.exit_signal,"label":wire_label(k,s),"updatedAt":s.updated,"sequence":s.sequence,"cols":s.cols,"rows":s.rows,"supportsConditionalWrites":true})
 }
 fn summary(k: &Key, s: &Session) -> Value {
     let mut v = snapshot(k, s);
     let o = v.as_object_mut().unwrap();
-    for f in ["history", "sequence", "cols", "rows"] {
+    for f in ["history", "sequence", "cols", "rows", "supportsConditionalWrites"] {
         o.remove(f);
     }
     o.insert(
@@ -1067,6 +1088,7 @@ impl TerminalManager {
             has_running_subprocess: false,
             child_command: None,
             input_count: 0,
+            paste: None,
         };
         let result = snapshot(&k, &s);
         sessions.insert(k.clone(), s);
@@ -1219,35 +1241,136 @@ impl TerminalManager {
             if tag == "terminal.resize" {
                 return Ok(Value::Null);
             }
+            if tag == "terminal.write" && p.get("expectedPid").is_some() {
+                return Err(json!({"_tag":"TerminalProcessChangedError"}));
+            }
             return Err(lookup(&k));
         };
         match tag {
             "terminal.write" => {
+                let bracketed = p.get("bracketedPaste").and_then(Value::as_str);
+                let plain = p.get("plainWrite").and_then(Value::as_str);
+                let valid_phase = |v: Option<&str>| {
+                    v.is_none_or(|v| matches!(v, "start" | "continue" | "end" | "abort"))
+                };
+                let invalid = || json!({"_tag":"TerminalError","message":"Invalid terminal input"});
+                if !valid_phase(bracketed) || !valid_phase(plain) {
+                    return Err(invalid());
+                }
+                // Empty data is only meaningful as the abort of a plain write.
                 let data = p
                     .get("data")
                     .and_then(Value::as_str)
-                    .filter(|v| !v.is_empty() && v.chars().count() <= 65536)
-                    .ok_or_else(
-                        || json!({"_tag":"TerminalError","message":"Invalid terminal input"}),
-                    )?;
-                if let Some(f) = s.master.as_mut() {
-                    f.write_all(data.as_bytes()).map_err(|_|json!({"_tag":"TerminalWriteError","threadId":k.0,"terminalId":k.1,"terminalPid":s.pid,"message":"Failed to write to terminal"}))?;
+                    .filter(|v| (plain == Some("abort")) == v.is_empty() && v.chars().count() <= 65536)
+                    .ok_or_else(invalid)?;
+                let expected = match p.get("expectedPid") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(
+                        v.as_u64()
+                            .filter(|n| *n > 0 && *n <= u64::from(u32::MAX))
+                            .ok_or_else(invalid)? as u32,
+                    ),
+                };
+                if expected.is_some() && (s.pid != expected || s.status != "running") {
+                    return Err(json!({"_tag":"TerminalProcessChangedError"}));
+                }
+                if s.master.is_none() {
+                    if s.status != "exited" {
+                        return Err(
+                            json!({"_tag":"TerminalNotRunningError","threadId":k.0,"terminalId":k.1,"message":"Terminal is not running"}),
+                        );
+                    }
+                    return Ok(Value::Null);
+                }
+                let werr = |m: &str| json!({"_tag":"TerminalWriteError","threadId":k.0,"terminalId":k.1,"terminalPid":s.pid,"message":m});
+                let phase = bracketed.or(plain);
+                if phase.is_some()
+                    && (viewer.is_none()
+                        || p.get("binary") == Some(&json!(true))
+                        || p.get("reply") == Some(&json!(true))
+                        || (bracketed.is_some() && plain.is_some()))
+                {
+                    return Err(werr("Invalid split terminal write"));
+                }
+                let is_bracketed = bracketed.is_some();
+                // A sender that went quiet cannot close its bracket; close it for them.
+                if s.paste.as_ref().is_some_and(|x| x.last_write.elapsed() >= PASTE_IDLE) {
+                    if let Some(old) = s.paste.take() {
+                        if old.bracketed {
+                            if let Some(f) = s.master.as_mut() {
+                                let _ = f.write_all(PASTE_END.as_bytes());
+                            }
+                        }
+                    }
+                }
+                let mut out: Option<&str> = Some(data);
+                match phase {
+                    Some(phase @ ("continue" | "end" | "abort")) => {
+                        let active = s
+                            .paste
+                            .as_ref()
+                            .is_some_and(|x| Some(x.owner.as_str()) == viewer && x.bracketed == is_bracketed);
+                        if !active {
+                            if phase == "abort" {
+                                return Ok(Value::Null);
+                            }
+                            return Err(werr("Split terminal write is no longer active"));
+                        }
+                        let paste = s.paste.as_mut().unwrap();
+                        if is_bracketed
+                            && phase == "end"
+                            && !format!("{}{}", paste.trailing, data).ends_with(PASTE_END)
+                        {
+                            return Err(werr("Missing end of bracketed paste"));
+                        }
+                        paste.last_write = std::time::Instant::now();
+                        if phase == "continue" {
+                            let all = format!("{}{}", paste.trailing, data);
+                            let keep = all.chars().count().saturating_sub(PASTE_END.len() - 1);
+                            paste.trailing = all.chars().skip(keep).collect();
+                        } else {
+                            s.paste = None;
+                            if phase == "abort" {
+                                out = if is_bracketed { Some(PASTE_END) } else { None };
+                            }
+                        }
+                    }
+                    Some("start") => {
+                        if s.paste.as_ref().is_some_and(|x| Some(x.owner.as_str()) == viewer) {
+                            return Err(werr("Split terminal write already active"));
+                        }
+                        if is_bracketed && !data.starts_with(PASTE_START) {
+                            return Err(werr("Missing start of bracketed paste"));
+                        }
+                        let keep = data.chars().count().saturating_sub(PASTE_END.len() - 1);
+                        s.paste = Some(Paste {
+                            owner: viewer.unwrap_or_default().to_owned(),
+                            bracketed: is_bracketed,
+                            last_write: std::time::Instant::now(),
+                            trailing: data.chars().skip(keep).collect(),
+                        });
+                    }
+                    _ => {}
+                }
+                if let (Some(out), Some(f)) = (out, s.master.as_mut()) {
+                    f.write_all(out.as_bytes()).map_err(|_| werr("Failed to write to terminal"))?;
                     s.input_count = s.input_count.saturating_add(1);
-                } else if s.status != "exited" {
-                    return Err(
-                        json!({"_tag":"TerminalNotRunningError","threadId":k.0,"terminalId":k.1,"message":"Terminal is not running"}),
-                    );
                 }
             }
             "terminal.clear" => {
+                // Controls embedded in an unfinished CSI already ran before the clear.
+                if s.pending_control.starts_with("\u{1b}[") {
+                    s.pending_control.retain(|c| c > '\u{0f}');
+                }
                 s.history.clear();
-                s.pending_control.clear();
                 self.persist_immediate(&k, "");
                 s.sequence += 1;
                 s.updated = now();
-                self.emit(
-                    json!({"type":"cleared","threadId":k.0,"terminalId":k.1,"sequence":s.sequence}),
-                );
+                let mut event = json!({"type":"cleared","threadId":k.0,"terminalId":k.1,"sequence":s.sequence});
+                if !s.pending_control.is_empty() {
+                    event["pendingControlSequence"] = json!(pending_replay(&s.pending_control));
+                }
+                self.emit(event);
             }
             "terminal.resize" => {
                 let cols = grid(p, "cols", 0, 1000)?;
@@ -1525,6 +1648,43 @@ mod tests {
         assert!(pending.is_empty());
         assert_eq!(sanitize_history(&mut pending, "\x1bZx"), "x");
         assert_eq!(trim_history("a界b", 3), "b");
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn conditional_and_split_writes_follow_the_live_process() {
+        let manager = Arc::new(TerminalManager::default());
+        let input = json!({"threadId":"cond", "terminalId":"term-1", "cwd":"/tmp"});
+        let mut stream = manager.stream_for_viewer("terminal.attach", &input, Some("v1"));
+        let first = stream.recv().await.unwrap().unwrap();
+        assert_eq!(first[0]["snapshot"]["supportsConditionalWrites"], true);
+        let pid = first[0]["snapshot"]["pid"].as_u64().unwrap();
+        let write = |extra: Value, viewer: Option<&str>| {
+            let mut p = json!({"threadId":"cond", "terminalId":"term-1", "data":"x"});
+            p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            manager.dispatch_for_viewer("terminal.write", &p, viewer)
+        };
+        assert!(write(json!({"expectedPid":pid, "data":":\n"}), None).is_ok());
+        assert_eq!(write(json!({"expectedPid":pid + 1}), None).unwrap_err()["_tag"], "TerminalProcessChangedError");
+        // Empty data is valid only as the abort of a plain write.
+        assert_eq!(write(json!({"data":""}), None).unwrap_err()["_tag"], "TerminalError");
+        assert!(write(json!({"data":"", "plainWrite":"abort"}), Some("v1")).is_ok());
+        assert_eq!(write(json!({"data":"x", "plainWrite":"abort"}), Some("v1")).unwrap_err()["_tag"], "TerminalError");
+        // A split write needs a viewer and an active paste to continue.
+        assert_eq!(write(json!({"plainWrite":"start"}), None).unwrap_err()["_tag"], "TerminalWriteError");
+        assert_eq!(write(json!({"plainWrite":"continue"}), Some("v1")).unwrap_err()["_tag"], "TerminalWriteError");
+        assert!(write(json!({"plainWrite":"start"}), Some("v1")).is_ok());
+        assert!(write(json!({"plainWrite":"continue"}), Some("v1")).is_ok());
+        assert!(write(json!({"data":"", "plainWrite":"abort"}), Some("v1")).is_ok());
+        assert_eq!(write(json!({"plainWrite":"continue"}), Some("v1")).unwrap_err()["_tag"], "TerminalWriteError");
+        assert_eq!(write(json!({"bracketedPaste":"start", "data":"no marker"}), Some("v1")).unwrap_err()["_tag"], "TerminalWriteError");
+        assert!(write(json!({"bracketedPaste":"start", "data":"\u{1b}[200~hi"}), Some("v1")).is_ok());
+        assert_eq!(write(json!({"bracketedPaste":"end", "data":"tail"}), Some("v1")).unwrap_err()["_tag"], "TerminalWriteError");
+        assert!(write(json!({"bracketedPaste":"end", "data":"\u{1b}[201~"}), Some("v1")).is_ok());
+        manager.dispatch("terminal.close", &json!({"threadId":"cond", "terminalId":"term-1"})).unwrap();
+        assert_eq!(
+            manager.dispatch("terminal.write", &json!({"threadId":"cond", "terminalId":"term-1", "data":"x", "expectedPid":pid})).unwrap_err()["_tag"],
+            "TerminalProcessChangedError"
+        );
     }
     #[cfg(unix)]
     #[tokio::test]

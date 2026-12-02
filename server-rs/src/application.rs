@@ -6,7 +6,7 @@ use crate::{
     event_bus::EventBus,
     http_server::{BoxFuture, RpcApplication, RpcFailure},
     rpc::Request,
-    thread_commands::{create_thread_with_import, CreateThread},
+    thread_commands::{create_thread_with_options, CreateThread},
     transport::HttpRejection,
 };
 use axum::{
@@ -538,6 +538,53 @@ fn issued_asset(issued: crate::attachment_asset::IssuedAssetUrl) -> Value {
     value
 }
 
+/// The wire form of one thread event on a subscribeThread stream.
+fn thread_event_item(event: crate::event_store::StoredEvent) -> Value {
+    let mut e = event.event;
+    if e.event_type == "context-handoff.updated" {
+        crate::context_handoff::project_for_wire(&mut e.payload);
+    }
+    let mut item = json!({"kind":"event","sequence":event.sequence,"event":{"id":e.id,"threadId":e.stream_id,"type":e.event_type,"occurredAt":e.occurred_at,"payload":e.payload}});
+    if let Some(instance) = e.metadata.get("providerInstanceId").filter(|v| !v.is_null()) {
+        item["event"]["providerInstanceId"] = instance.clone();
+    }
+    item
+}
+
+/// Catch a subscription up after its broadcast receiver lagged: replay the thread's
+/// events after `cursor`, or send a fresh snapshot when the gap is too large to replay.
+/// Shell streams read their deltas from the projection by cursor, so they only resume.
+fn resync_after_lag(
+    bus: &crate::event_bus::EventBus,
+    identities: &crate::repository_identity::RepositoryIdentityCache,
+    shell: bool,
+    thread_id: Option<&str>,
+    cursor: &mut i64,
+) -> Result<Vec<Value>, String> {
+    if shell {
+        let Some((seq, mut deltas)) = bus.shell_resume(*cursor).map_err(|e| format!("{e:?}"))? else {
+            return Err(format!("shell cannot resume from {cursor}"));
+        };
+        *cursor = seq;
+        for delta in &mut deltas {
+            if delta["kind"] == "project.updated" {
+                enrich_project_identity(identities, &mut delta["project"]);
+            }
+        }
+        return Ok(deltas);
+    }
+    let id = thread_id.ok_or("thread subscription without a thread id")?;
+    if let Some((seq, events)) = bus.thread_resume(id, *cursor).map_err(|e| format!("{e:?}"))? {
+        *cursor = seq;
+        return Ok(events.into_iter().map(thread_event_item).collect());
+    }
+    let Some((seq, projection)) = bus.thread_snapshot(id).map_err(|e| format!("{e:?}"))? else {
+        return Err(format!("thread {id} not found"));
+    };
+    *cursor = seq;
+    Ok(vec![json!({"kind":"snapshot","snapshotSequence":seq,"projection":projection})])
+}
+
 fn enrich_project_identity(
     cache: &crate::repository_identity::RepositoryIdentityCache,
     project: &mut Value,
@@ -696,14 +743,8 @@ impl RpcApplication for Application {
                 };
                 match crate::pull_request_diff::read(projects, &input) {
                     Ok(value) => (200, value),
-                    Err(error) => (
-                        if error["_tag"] == "PullRequestUnavailableError" {
-                            503
-                        } else {
-                            502
-                        },
-                        error,
-                    ),
+                    // 503 rather than 502: Cloudflare swaps an origin 502 for its own page.
+                    Err(error) => (503, error),
                 }
             })
             .await
@@ -796,11 +837,14 @@ impl RpcApplication for Application {
                     Json(json!({ "_tag": "EnvironmentResourceNotFoundError", "message": "Thread not found" })),
                 )
                     .into_response(),
-                Err(_) => (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "_tag": "OrchestrationV2GetThreadProjectionError", "threadId": thread_id, "message": "Failed to load orchestration V2 thread" })),
-                )
-                    .into_response(),
+                Err(error) => {
+                    eprintln!("[thread-load] bounded snapshot {thread_id} failed: {error:?}");
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({ "_tag": "OrchestrationV2GetThreadProjectionError", "threadId": thread_id, "message": "Failed to load orchestration V2 thread" })),
+                    )
+                        .into_response()
+                }
             }
         })
     }
@@ -930,9 +974,11 @@ impl RpcApplication for Application {
         }
         if !crate::terminal::TerminalManager::handles(&request.tag)
             && !crate::workspace_rpc::handles(&request.tag)
+            && !crate::workspace_folders::handles(&request.tag)
             && !crate::provider_auth::handles(&request.tag)
             && !crate::provider_install::handles(&request.tag)
             && !crate::vcs_status::handles(&request.tag)
+            && !crate::server_small_methods::handles(&request.tag)
             && !matches!(
                 request.tag.as_str(),
                 "server.probe"
@@ -1180,6 +1226,15 @@ impl RpcApplication for Application {
             }
             if request.tag == "cloud.getRelayClientStatus" {
                 return Ok(resolve_relay_client_status(&secrets_dir).await);
+            }
+            if request.tag == "server.getSettings" {
+                return Ok(settings.snapshot());
+            }
+            if request.tag == "server.getProviderRuntimeModeLimits" {
+                return crate::server_small_methods::runtime_mode_limits(&settings.private_snapshot(), &request.payload);
+            }
+            if request.tag == "peerLinks.names" {
+                return crate::server_small_methods::peer_link_names(&auth.db);
             }
             if request.tag == "peerLinks.list" {
                 let links = crate::peer_links::list(&auth.db).await.map_err(|error| RpcFailure::Fail(crate::peer_links::wire_error(error)))?;
@@ -2087,10 +2142,12 @@ impl RpcApplication for Application {
                         ));
                     }
                     let workspace = path.to_string_lossy();
+                    let tracked = crate::workspace_folders::tracked_for_create(&workspace, input)
+                        .map_err(|message| RpcFailure::Fail(json!({"_tag":"ProjectMutationError","commandId":command_id,"message":message})))?;
                     let bus = bus.ok_or_else(|| failure("Orchestration is unavailable"))?;
                     let now =
                         chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-                    let result = crate::project_sink::create_project_ordered(
+                    let result = crate::project_sink::create_project_ordered_with_folders(
                         &bus,
                         crate::project_commands::CreateProject {
                             command_id,
@@ -2102,6 +2159,7 @@ impl RpcApplication for Application {
                                 .and_then(Value::as_array)
                                 .map(Vec::as_slice),
                         },
+                        &tracked.iter().map(crate::workspace_folders::TrackedFolder::to_json).collect::<Vec<_>>(),
                         &uuid::Uuid::new_v4().to_string(),
                         &now,
                     )
@@ -2142,14 +2200,19 @@ impl RpcApplication for Application {
                 }
                 let bus = bus.ok_or_else(|| failure("Orchestration is unavailable"))?;
                 let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-                let receipt = crate::project_update::dispatch(
+                let receipt = crate::workspace_folders::dispatch_project_update(
                     &bus,
                     command_id,
                     project_id,
                     &normalized,
                     &now,
                 )
-                .map_err(|_| failure("Failed to update project"))?;
+                .map_err(|error| match error {
+                    crate::workspace_folders::ProjectUpdateError::Invalid(message) => RpcFailure::Fail(
+                        json!({"_tag":"ProjectMutationError","commandId":command_id,"message":message}),
+                    ),
+                    crate::workspace_folders::ProjectUpdateError::Bus(_) => failure("Failed to update project"),
+                })?;
                 if receipt.status == "rejected" {
                     let message = receipt
                         .error
@@ -2188,6 +2251,18 @@ impl RpcApplication for Application {
                     &db,
                     &settings.snapshot(),
                 );
+            }
+            if crate::workspace_folders::handles(&request.tag) {
+                let bus = bus.ok_or_else(|| failure("Orchestration is unavailable"))?;
+                let snapshot = settings.snapshot();
+                let submodules = (request.tag == "workspace.addTaskFolderRepository")
+                    .then(|| worktree_submodule_setting(&bus, &snapshot, request.payload["repositoryPath"].as_str().unwrap_or("")))
+                    .flatten();
+                return tokio::task::spawn_blocking(move || {
+                    crate::workspace_folders::dispatch(&request.tag, &request.payload, &bus, &snapshot, submodules.as_deref())
+                })
+                .await
+                .map_err(|_| failure("Workspace worker failed"))?;
             }
             if crate::workspace_rpc::handles(&request.tag) {
                 return crate::workspace_rpc::dispatch(
@@ -2606,7 +2681,7 @@ impl RpcApplication for Application {
                 return Ok(config);
             }
             if request.tag == "server.probe" && request.payload.is_object() {
-                return Ok(json!({}));
+                return Ok(json!({"serverTime": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)}));
             }
             if request.tag == "server.getHostResources" {
                 return tokio::task::spawn_blocking(crate::host_resources::read)
@@ -3479,6 +3554,17 @@ impl RpcApplication for Application {
                     let run_id=required("runId").ok_or_else(invalid)?;
                     let text=if command_type=="queued-run.edit" {Some(payload.get("text").and_then(Value::as_str).ok_or_else(invalid)?)}else{None};
                     let context=match payload.get("context") {None=>None,Some(v) if v.is_object()=>Some(v),_=>return Err(invalid())};
+                    let model_selection=match payload.get("modelSelection") {
+                        None if command_type=="queued-run.edit" => None,
+                        Some(sel) if command_type=="queued-run.edit" => {
+                            let instance=sel.get("instanceId").and_then(Value::as_str).map(str::trim).filter(|v|!v.is_empty()&&v.len()<=64).ok_or_else(invalid)?;
+                            let model=sel.get("model").and_then(Value::as_str).map(str::trim).filter(|v|!v.is_empty()).ok_or_else(invalid)?;
+                            let mut normalized=json!({"instanceId":instance,"model":model});
+                            if let Some(options)=sel.get("options") { normalized["options"]=normalize_provider_options(options).ok_or_else(invalid)?; }
+                            Some(normalized)
+                        },
+                        _ => return Err(invalid()),
+                    };
                     let (claimed,paths)=match payload.get("attachments") {
                         None=>(None,vec![]),
                         Some(v) if command_type=="queued-run.edit"=>{
@@ -3488,7 +3574,7 @@ impl RpcApplication for Application {
                         },
                         _=>return Err(invalid()),
                     };
-                    let op=if let Some(text)=text {crate::queue_ops::QueueOp::Edit{text,attachments:claimed.as_ref(),context}}else{crate::queue_ops::QueueOp::Cancel};
+                    let op=if let Some(text)=text {crate::queue_ops::QueueOp::Edit{text,attachments:claimed.as_ref(),context,model_selection:model_selection.as_ref()}}else{crate::queue_ops::QueueOp::Cancel};
                     let result=crate::queue_ops::dispatch(&bus,command_id,thread_id,run_id,op,&now).map_err(crate::message_commands::DispatchError::from);
                     let keep=result.as_ref().is_ok_and(|r|r.receipt.status!="rejected") && claimed.as_ref().is_some_and(|claimed|bus.commit(|tx| {let stored:Option<String>=tx.query_row("SELECT m.payload_json FROM orchestration_v2_projection_runs r JOIN orchestration_v2_projection_messages m ON m.message_id=json_extract(r.payload_json,'$.userMessageId') WHERE r.thread_id=?1 AND r.run_id=?2",rusqlite::params![thread_id,run_id],|r|r.get(0)).optional()?; Ok((stored.and_then(|s|serde_json::from_str::<Value>(&s).ok()).is_some_and(|v|v["attachments"]==*claimed),vec![]))}).unwrap_or(true));
                     if !keep {crate::attachment_store::release(&paths);}
@@ -3826,7 +3912,7 @@ impl RpcApplication for Application {
                         row.get(0)
                     })
                     .map_err(|_| failure("Database unavailable"))?;
-                let result = create_thread_with_import(
+                let result = create_thread_with_options(
                     &bus,
                     CreateThread {
                         command_id,
@@ -3846,6 +3932,7 @@ impl RpcApplication for Application {
                     &uuid::Uuid::new_v4().to_string(),
                     &now,
                     imported.as_ref(),
+                    payload.get("titleRenamed") == Some(&json!(true)),
                 )
                 .map_err(|_| failure("Failed to dispatch orchestration V2 command"))?;
                 if result.receipt.status == "rejected" {
@@ -4419,6 +4506,7 @@ impl RpcApplication for Application {
                 return;
             };
             if !shell && thread_id.is_none() {
+                eprintln!("[thread-load] subscribeThread without a threadId");
                 let _ = tx.send(Err(fail())).await;
                 return;
             }
@@ -4427,6 +4515,7 @@ impl RpcApplication for Application {
                 Some(v) => match v.as_i64().filter(|v| *v >= 0) {
                     Some(n) => Some(n),
                     None => {
+                        eprintln!("[thread-load] invalid afterSequence {v}");
                         let _ = tx.send(Err(fail())).await;
                         return;
                     }
@@ -4434,7 +4523,8 @@ impl RpcApplication for Application {
             };
             let (_, mut live) = match bus.subscribe_application() {
                 Ok(v) => v,
-                Err(_) => {
+                Err(error) => {
+                    eprintln!("[thread-load] subscribe_application failed: {error:?}");
                     let _ = tx.send(Err(fail())).await;
                     return;
                 }
@@ -4610,7 +4700,27 @@ impl RpcApplication for Application {
                     }
                     event = live.recv() => match event {
                         Ok(e) => e,
-                        Err(_) => {
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                            // A busy thread can outrun the bounded broadcast channel. The
+                            // projection is durable, so catch up from the cursor instead of
+                            // failing the stream.
+                            eprintln!("[thread-load] subscribe lagged by {skipped} events; resyncing from {cursor}");
+                            match resync_after_lag(&bus, &identities, shell, thread_id.as_deref(), &mut cursor) {
+                                Ok(items) => {
+                                    if !items.is_empty() && tx.send(Ok(items)).await.is_err() {
+                                        return;
+                                    }
+                                }
+                                Err(error) => {
+                                    eprintln!("[thread-load] resync after lag failed: {error}");
+                                    let _ = tx.send(Err(fail())).await;
+                                    return;
+                                }
+                            }
+                            continue;
+                        }
+                        Err(error) => {
+                            eprintln!("[thread-load] live stream closed: {error:?}");
                             let _ = tx.send(Err(fail())).await;
                             return;
                         }
@@ -4625,7 +4735,8 @@ impl RpcApplication for Application {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                     let (seq, mut deltas) = match bus.shell_resume(cursor) {
                         Ok(Some(v)) => v,
-                        _ => {
+                        other => {
+                            eprintln!("[thread-load] shell_resume from {cursor} failed: {:?}", other.map(|_| ()));
                             let _ = tx.send(Err(fail())).await;
                             return;
                         }
@@ -4643,6 +4754,7 @@ impl RpcApplication for Application {
                     && Some(event.event.stream_id.as_str()) == thread_id.as_deref()
                 {
                     let mut batch = vec![event];
+                    let mut lagged = false;
                     if crate::event_bus::thread_event_coalescible(&batch[0]) {
                         let deadline = tokio::time::Instant::now() + Duration::from_millis(50);
                         while batch.len() < 512 {
@@ -4653,7 +4765,13 @@ impl RpcApplication for Application {
                             let event = match next {
                                 Err(_) => break,
                                 Ok(Ok(event)) => event,
-                                Ok(Err(_)) => {
+                                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped))) => {
+                                    eprintln!("[thread-load] subscribe lagged by {skipped} events while batching; resyncing");
+                                    lagged = true;
+                                    break;
+                                }
+                                Ok(Err(error)) => {
+                                    eprintln!("[thread-load] live stream closed: {error:?}");
                                     let _ = tx.send(Err(fail())).await;
                                     return;
                                 }
@@ -4672,15 +4790,23 @@ impl RpcApplication for Application {
                         }
                     }
                     cursor = batch.last().unwrap().sequence;
-                    let items = crate::event_bus::coalesce_thread_events(batch).into_iter().map(|event| {
-                        let mut e = event.event;
-                        if e.event_type == "context-handoff.updated" { crate::context_handoff::project_for_wire(&mut e.payload); }
-                        let mut item = json!({"kind":"event","sequence":event.sequence,"event":{"id":e.id,"threadId":e.stream_id,"type":e.event_type,"occurredAt":e.occurred_at,"payload":e.payload}});
-                        if let Some(instance) = e.metadata.get("providerInstanceId").filter(|v| !v.is_null()) { item["event"]["providerInstanceId"] = instance.clone(); }
-                        item
-                    }).collect();
+                    let items: Vec<Value> = crate::event_bus::coalesce_thread_events(batch).into_iter().map(thread_event_item).collect();
                     if tx.send(Ok(items)).await.is_err() {
                         return;
+                    }
+                    if lagged {
+                        match resync_after_lag(&bus, &identities, shell, thread_id.as_deref(), &mut cursor) {
+                            Ok(items) => {
+                                if !items.is_empty() && tx.send(Ok(items)).await.is_err() {
+                                    return;
+                                }
+                            }
+                            Err(error) => {
+                                eprintln!("[thread-load] resync after lag failed: {error}");
+                                let _ = tx.send(Err(fail())).await;
+                                return;
+                            }
+                        }
                     }
                 }
             }
@@ -5863,6 +5989,37 @@ mod tests {
             app.dispatch(principal.clone(), update).await.unwrap()["title"],
             "New"
         );
+        // Folder edits apply to the stored list and come back on the project.
+        let extra = std::env::temp_dir().join(format!("t3-project-extra-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&extra).unwrap();
+        let track = request(
+            "projects.mutate",
+            json!({"type":"project.update","commandId":"track","projectId":"p","trackFolders":[{"path":extra.to_str().unwrap(),"name":"Extra"}]}),
+        );
+        app.authorize(&principal, &track).unwrap();
+        let tracked = app.dispatch(principal.clone(), track).await.unwrap();
+        assert_eq!(
+            tracked["trackedFolders"],
+            json!([{"path":extra.to_str().unwrap(),"name":"Extra"}])
+        );
+        let refused = request(
+            "projects.mutate",
+            json!({"type":"project.update","commandId":"own","projectId":"p","trackedFolders":[{"path":root.to_str().unwrap(),"name":"Own"}]}),
+        );
+        assert!(matches!(
+            app.dispatch(principal.clone(), refused).await,
+            Err(RpcFailure::Fail(v)) if v["_tag"] == "ProjectMutationError"
+        ));
+        // Approving a layout command is running code on the host.
+        let approve = request(
+            "workspace.approveLayoutCommands",
+            json!({"projectId":"p","approvals":[]}),
+        );
+        assert!(matches!(
+            app.authorize(&principal, &approve),
+            Err(RpcFailure::Fail(v)) if v["requiredScope"] == "terminal:operate"
+        ));
+        std::fs::remove_dir_all(extra).unwrap();
         let workspace = root.join("new-workspace");
         let create = request(
             "projects.mutate",
@@ -6216,8 +6373,12 @@ mod tests {
         let probe = request("server.probe", json!({}));
         assert!(app.authorize(&principal, &probe).is_ok());
         assert_eq!(
-            app.dispatch(principal.clone(), probe).await.unwrap(),
-            json!({})
+            app.dispatch(principal.clone(), probe)
+                .await
+                .unwrap()["serverTime"]
+                .as_str()
+                .is_some_and(|t| chrono::DateTime::parse_from_rfc3339(t).is_ok()),
+            true
         );
         assert!(app
             .authorize(&principal, &request("server.probe", Value::Null))
@@ -6798,6 +6959,89 @@ mod tests {
             }
             _ => panic!("expected domain rejection"),
         }
+    }
+    #[tokio::test]
+    async fn lagging_thread_subscription_resyncs_instead_of_failing() {
+        let (app, principal) = setup();
+        let mut db = Connection::open_in_memory().unwrap();
+        crate::migrations::run_ported_migrations(&mut db).unwrap();
+        // A tiny broadcast channel forces the subscriber to lag behind a burst.
+        let bus = EventBus::new(db, 2);
+        let app = app.with_event_bus(bus.clone());
+        crate::project_sink::create_project_ordered(
+            &bus,
+            crate::project_commands::CreateProject {
+                command_id: "p-cmd",
+                project_id: "p",
+                title: "Project",
+                workspace_root: "/work",
+                scripts: None,
+            },
+            "p-event",
+            "2026-01-01T00:00:00.000Z",
+        )
+        .unwrap();
+        crate::thread_commands::create_thread_ordered(
+            &bus,
+            crate::thread_commands::CreateThread {
+                command_id: "t-cmd",
+                thread_id: "t",
+                project_id: "p",
+                title: "Thread",
+                model_selection: &json!({"instanceId":"codex","model":"gpt"}),
+                runtime_mode: "full-access",
+                interaction_mode: "default",
+                branch: None,
+                worktree_path: None,
+                created_by: "user",
+                creation_source: &json!("web"),
+                link_origin: None,
+                delegated_from: None,
+            },
+            "t-event",
+            "2026-01-01T00:00:00.000Z",
+        )
+        .unwrap();
+        let subscribe = request("orchestration.subscribeThread", json!({"threadId":"t"}));
+        let mut thread = app.stream(principal, &subscribe).unwrap();
+        let initial = thread.recv().await.unwrap().unwrap();
+        assert_eq!(initial[0]["kind"], "snapshot");
+        let mut last = 0;
+        for n in 0..20 {
+            let events = bus
+                .commit(|tx| {
+                    let event = crate::event_store::Event {
+                        id: format!("update-{n}"),
+                        aggregate_kind: "thread".into(),
+                        stream_id: "t".into(),
+                        event_type: "thread.updated".into(),
+                        occurred_at: "2026-01-01T00:00:01.000Z".into(),
+                        command_id: None,
+                        causation_event_id: None,
+                        correlation_id: None,
+                        actor_kind: "server".into(),
+                        payload: json!({"title":format!("Updated {n}")}),
+                        metadata: json!({}),
+                    };
+                    let events = crate::event_store::append(tx, &[event])?;
+                    Ok((events.last().unwrap().sequence, events))
+                })
+                .unwrap();
+            last = events;
+        }
+        let mut reached = 0;
+        while reached < last {
+            let batch = tokio::time::timeout(Duration::from_secs(5), thread.recv())
+                .await
+                .expect("stream stalled")
+                .expect("stream ended")
+                .expect("lag must resync, not fail the stream");
+            for item in batch {
+                let seq = item["sequence"].as_i64().or(item["snapshotSequence"].as_i64()).unwrap_or(0);
+                reached = reached.max(seq);
+            }
+        }
+        assert_eq!(reached, last);
     }
     #[tokio::test]
     async fn shell_and_thread_subscriptions_capture_snapshots_and_live_changes() {

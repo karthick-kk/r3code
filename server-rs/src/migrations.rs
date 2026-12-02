@@ -197,16 +197,16 @@ pub fn run_initial_migrations(db: &mut Connection) -> Result<MigrationReport, Mi
     })
 }
 
-/// Apply the currently ported contiguous history through migration 102.
+/// Apply the currently ported contiguous history through migration 119.
 pub fn run_ported_migrations(db: &mut Connection) -> Result<MigrationReport, MigrationError> {
-    run_ported_migrations_to(db, 102)
+    run_ported_migrations_to(db, 119)
 }
 
 pub fn run_ported_migrations_to(
     db: &mut Connection,
     target: i64,
 ) -> Result<MigrationReport, MigrationError> {
-    if !(55..=102).contains(&target) {
+    if !(55..=119).contains(&target) {
         return Err(MigrationError::Sql("unsupported migration target".into()));
     }
     let first = run_initial_migrations(db)?;
@@ -241,6 +241,8 @@ pub fn run_ported_migrations_to(
             crate::migration_084_089::apply_migration_084_089(tx, id)
         } else if (90..=102).contains(&id) {
             crate::migration_090_102::apply_migration_090_102(tx, id)
+        } else if (103..=119).contains(&id) {
+            crate::migration_103_119::apply_migration_103_119(tx, id)
         } else {
             crate::migration_steps::apply_migration_step(tx, id)
         }
@@ -289,10 +291,10 @@ mod tests {
         }
     }
     #[test]
-    fn ported_history_runs_through_102_and_resumes() {
+    fn ported_history_runs_through_119_and_resumes() {
         let mut db = Connection::open_in_memory().unwrap();
         let report = run_ported_migrations(&mut db).unwrap();
-        assert_eq!(report.applied.len(), 102);
+        assert_eq!(report.applied.len(), 119);
         assert!(run_ported_migrations(&mut db).unwrap().applied.is_empty());
         assert_eq!(
             db.query_row(
@@ -301,7 +303,7 @@ mod tests {
                 |r| r.get::<_, i64>(0)
             )
             .unwrap(),
-            102
+            119
         );
     }
     #[test]

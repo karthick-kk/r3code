@@ -55,6 +55,16 @@ assets. Headers in each file name the upstream path they came from.
   behaviour mirrors upstream's `RpcClient`.
 - `t3ui/backend/rpcConcurrency.ts` — mirrors upstream client-runtime
   `state/runtime.ts` command-scheduler semantics and keying.
+- `server-rs/src/migration_103_119.rs` — SQL schema translated from upstream
+  `apps/server/src/persistence/Migrations/103_*` through `119_*` (table, column
+  and index names and the deferred slash-command condition are upstream's).
+- `server-rs/src/workspace_folders.rs` — implements upstream's
+  `workspace.*` folder and task-folder wire contracts
+  (`packages/contracts/src/workspaceFolders.ts`), including upstream error
+  text.
+- `server-rs/data/model-manifest.json` — copied verbatim from upstream
+  `apps/server/src/provider/model-manifest.json` (provider model catalogue and
+  compatibility ranges).
 - `t3ui/desktop/snapShotSounds.ts` — base64 of upstream
   `apps/web/src/assets/snap-shot-whoosh.mp3` and `snap-shot-click.mp3`.
 
@@ -91,7 +101,7 @@ Including, but not limited to:
 - `t3ui/**` other than the paths listed above (components, pages, shell, store,
   commands, desktop integration, environments, backend runtime, tests);
 - `server-rs/src/**`, `server-rs/tests/**`, `server-rs/migrations/**` — the Rust
-  server and its storage layer;
+  server and its storage layer, other than the paths listed above;
 - `tools/**` — build, packaging, signing, release and runtime staging;
 - `website/`, `website-backend/` (held back from publication);
 - root and `docs/` documentation written for R3 Code.
