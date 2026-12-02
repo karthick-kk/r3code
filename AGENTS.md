@@ -69,6 +69,10 @@ GPUI sources, cached under `build/nsh-host-sources`. To prepare the host
 separately, run `python3 tools/prepare_nsh_host.py <checkout>` and pass
 `--host-source <checkout>` to the rebuild.
 
+Linux: a self-contained Linux build is `python3 tools/rebuild_r3_appimage.py`,
+producing an AppImage. mac-only host features compile out via
+`#[cfg(target_os = "macos")]`, so the host builds on both platforms.
+
 ## Working agreements
 
 - Prefer small, reviewable changes; one behaviour change per commit.

@@ -11,6 +11,7 @@
 /servo-eval
 /.cua
 /server-rs/target
+*.AppImage
 
 # local tool state (browse relay token etc.)
 .local/

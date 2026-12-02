@@ -16,6 +16,20 @@ The script builds the native host by default and uses the saved appearance setti
 
 The rebuild reconstructs the patched host from NSH 0.4.0 and checksum-pinned GPUI sources. It caches the checkout under `build/nsh-host-sources`, keyed by the pinned patched tree. To prepare the host separately, run `python3 tools/prepare_nsh_host.py <checkout>` and pass `--host-source <checkout>` to the rebuild script. Pass `--host-source-sha256 <fingerprint>` to require a previously recorded host source fingerprint. The build records the source and host executable fingerprints separately.
 
+### Building for Linux
+
+A self-contained Linux build is produced with:
+
+```sh
+python3 tools/rebuild_r3_appimage.py --output R3Code-x86_64.AppImage
+```
+
+The output is a portable `R3Code-x86_64.AppImage` that works when mounted at
+any runtime path, because the launcher self-resolves its bundle via
+`readlink("/proc/self/exe")` rather than a compile-time bundle root.
+
+Prerequisites: WebKitGTK 6.0 (`libwebkitgtk-6.0.so.4`; `apt install libwebkitgtk-6.0-4` on Debian/Ubuntu, `pacman -S webkitgtk-6.0` on Arch), GTK 4 (`libgtk-4.so.1`; `apt install libgtk-4-1`, `pacman -S gtk4`), Vulkan (`libvulkan.so.1`; `apt install libvulkan1`, `pacman -S vulkan-icd-loader`), and FUSE (`/dev/fuse`; `fuse3`/`libfuse2` on Debian/Ubuntu, `fuse2`/`fuse3` on Arch), plus `git`, `python3`, `clang`, `cargo` and `nsh` 0.4.0. `node` is optional and only needed for the device hub, preview, voice and cursor features — it is not required for the core client and is not bundled.
+
 ## Documentation
 
 - [CONTRIBUTING.md](CONTRIBUTING.md) — setup, checks, rights and attribution
