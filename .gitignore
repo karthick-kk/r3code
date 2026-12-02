@@ -1,6 +1,7 @@
 /.nsh/out
 /build
 /target
+/.claude/worktrees
 /third_party/t3code-server/dist
 /tools/__pycache__
 /workspace
