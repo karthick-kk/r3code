@@ -42,7 +42,7 @@ The Linux build path is a sibling to the macOS `.app` build, producing a portabl
 
 - The native host compiles on Linux (mac-only features compile out via `#[cfg(target_os = "macos")]`).
 - The server compiles on Linux.
-- The runtime-dependency probes resolve the required WebKitGTK 6.0, GTK 4, Vulkan and FUSE sonames/packages.
+- The runtime-dependency probes resolve the required WebKitGTK 6.0, GTK 4, Vulkan and FUSE sonames/packages. Systems that cannot install FUSE can still run the AppImage via `--appimage-extract-and-run`.
 - The launcher, supervisor, staging and AppImage packaging tests pass.
 - The boot smoke test is a gated opt-in (`T3GPUI_RUN_LINUX_BOOT=1`), not run by default.
 

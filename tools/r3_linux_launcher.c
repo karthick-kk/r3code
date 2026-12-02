@@ -103,7 +103,9 @@ int main(void) {
     const char *home = getenv("HOME");
     if (!home || !*home) return 1;
     char data_dir[PATH_MAX], bootstrap_dir[PATH_MAX], parent[32];
-    if (snprintf(data_dir, sizeof(data_dir), "%s/.r3/server", home) >= (int)sizeof(data_dir) ||
+    /* data and bootstrap must share one app-owned parent so the supervisor's
+       single private_directory() check on data.parent covers both. */
+    if (snprintf(data_dir, sizeof(data_dir), "%s/.t3codegpui/server", home) >= (int)sizeof(data_dir) ||
         snprintf(bootstrap_dir, sizeof(bootstrap_dir), "%s/.t3codegpui/bootstrap", home) >= (int)sizeof(bootstrap_dir)) return 1;
     snprintf(parent, sizeof(parent), "%ld", (long)getpid());
 
@@ -141,7 +143,7 @@ int main(void) {
     dlclose(vulkan);
 
     if (access("/dev/fuse", F_OK) != 0) {
-        fprintf(stderr, "FUSE is required to mount the AppImage (missing /dev/fuse). Install: fuse3 libfuse2 (Debian/Ubuntu) or fuse2 fuse3 (Arch)\n");
+        fprintf(stderr, "FUSE is required to mount the AppImage (missing /dev/fuse). Install: fuse3 libfuse2 (Debian/Ubuntu) or fuse2 fuse3 (Arch) (or run with --appimage-extract-and-run if FUSE cannot be installed)\n");
         return 1;
     }
 

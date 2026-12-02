@@ -10,7 +10,7 @@ from tools import build_identity
 
 ROOT = Path(__file__).resolve().parent.parent
 
-PNG_FRAME_TYPES = (b"ic07", b"ic08", b"ic09", b"ic10")
+PNG_FRAME_TYPES = (b"ic07", b"ic08", b"ic09", b"ic10", b"ic11", b"ic12", b"ic13", b"ic14")
 
 
 def _iter_icns_frames(data: bytes) -> list[bytes]:
@@ -80,6 +80,15 @@ def stage_appdir(
     # Host + launcher + UI bundle.
     shutil.copy2(host, dst / "nsh-gpui-host")
     shutil.copy2(launcher, dst / "R3Code")
+    # appimagetool requires an AppRun at the AppDir root to produce a bootable
+    # AppImage. It execs the sibling R3Code launcher, which is the real entry.
+    apprun = dst / "AppRun"
+    apprun.write_text(
+        "#!/bin/sh\n"
+        'HERE="$(dirname "$(readlink -f "$0")")"\n'
+        'exec "$HERE/R3Code" "$@"\n'
+    )
+    apprun.chmod(0o755)
     nsh = dst / "nsh"; nsh.mkdir()
     shutil.copy2(ui / "bundle.nshc", nsh / "bundle.nshc")
     shutil.copy2(ui / "app.json", nsh / "app.json")

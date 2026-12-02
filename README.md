@@ -28,7 +28,7 @@ The output is a portable `R3Code-x86_64.AppImage` that works when mounted at
 any runtime path, because the launcher self-resolves its bundle via
 `readlink("/proc/self/exe")` rather than a compile-time bundle root.
 
-Prerequisites: WebKitGTK 6.0 (`libwebkitgtk-6.0.so.4`; `apt install libwebkitgtk-6.0-4` on Debian/Ubuntu, `pacman -S webkitgtk-6.0` on Arch), GTK 4 (`libgtk-4.so.1`; `apt install libgtk-4-1`, `pacman -S gtk4`), Vulkan (`libvulkan.so.1`; `apt install libvulkan1`, `pacman -S vulkan-icd-loader`), and FUSE (`/dev/fuse`; `fuse3`/`libfuse2` on Debian/Ubuntu, `fuse2`/`fuse3` on Arch), plus `git`, `python3`, `clang`, `cargo` and `nsh` 0.4.0. `node` is optional and only needed for the device hub, preview, voice and cursor features — it is not required for the core client and is not bundled.
+Prerequisites: WebKitGTK 6.0 (`libwebkitgtk-6.0.so.4`; `apt install libwebkitgtk-6.0-4` on Debian/Ubuntu, `pacman -S webkitgtk-6.0` on Arch), GTK 4 (`libgtk-4.so.1`; `apt install libgtk-4-1`, `pacman -S gtk4`), Vulkan (`libvulkan.so.1`; `apt install libvulkan1`, `pacman -S vulkan-icd-loader`), and FUSE (`/dev/fuse`; `fuse3`/`libfuse2` on Debian/Ubuntu, `fuse2`/`fuse3` on Arch — or run with `--appimage-extract-and-run` if FUSE cannot be installed), plus `git`, `python3`, `clang`, `cargo` and the `nsh` CLI (0.8.0+; host source pinned to NSH 0.4.0). `node` is optional and only needed for the device hub, preview, voice and cursor features — it is not required for the core client and is not bundled.
 
 ## Documentation
 

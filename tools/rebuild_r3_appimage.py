@@ -111,6 +111,8 @@ def prepare_appimage(
         raise FileExistsError(f"{output} already exists; choose another output")
     if default_theme and capture_source and python_archive is None:
         raise ValueError("A source-captured release candidate requires the pinned Python archive")
+    if build_host and host is not None:
+        raise ValueError("--host selects an existing executable and requires --skip-host-build")
 
     # Theme handling
     request = select_build_theme(theme_request, default_theme=default_theme)
@@ -134,6 +136,15 @@ def prepare_appimage(
         host_source_digest = stage_r3_source.source_tree_digest(host_source)
         if host_source_sha256 is not None and host_source_digest != host_source_sha256:
             raise ValueError("Patched NSH host checkout does not match the supplied source fingerprint")
+    # Record the R3 source-tree fingerprint alongside the host's when capturing
+    # sources, matching the mac orchestrator's --capture-source behavior.
+    source_digests = None
+    if capture_source:
+        source_digests = {
+            "r3SourceTreeSha256": stage_r3_source.source_tree_digest(ROOT),
+            "hostSourceTreeSha256": host_source_digest,
+            "hostBuiltFromSource": build_host,
+        }
 
     # Build host
     if build_host:
@@ -178,6 +189,10 @@ def prepare_appimage(
         python_metadata = None
         if python_archive is not None:
             python_metadata = json.loads((ROOT / "python-runtime.json").read_text())
+            # This is the Linux build; validate against the nested linux.x86_64
+            # digest, not the flat darwin archiveSha256 the mac orchestrator uses.
+            python_metadata["platform"] = "linux"
+            python_metadata["target"] = "x86_64"
             python_runtime = stage_python_runtime.stage_runtime(
                 python_archive.resolve(strict=True), temporary / "python-stage", python_metadata
             )
@@ -194,9 +209,17 @@ def prepare_appimage(
                 f"pass --default-theme or supply the checkout"
             ) from e
         meta = build_theme.stage_theme_build(ROOT / "t3ui" / "App.tsx", stage, request, sources)
-        identity = build_identity.build_identity(host=host, host_source=host_source)
+        try:
+            identity = build_identity.build_identity(host=host, host_source=host_source)
+        except (FileNotFoundError, subprocess.CalledProcessError) as e:
+            raise RuntimeError(
+                f"T3code reference checkout not found at {ROOT.parent / 'T3code'}; "
+                f"clone the reference checkout or pass --default-theme"
+            ) from e
         if host_source_digest is not None:
             identity.update({"hostSourceTreeSha256": host_source_digest, "hostBuiltFromSource": build_host})
+        if source_digests:
+            identity.update(source_digests)
         if python_metadata:
             identity.update({"pythonVersion": python_metadata["version"], "pythonArchiveSha256": python_metadata["archiveSha256"]})
 
@@ -228,6 +251,12 @@ def prepare_appimage(
             icon=Path(ROOT) / "assets" / "r3-icon.icns", dst=appdir,
             version=(ROOT / "R3_VERSION").read_text().strip(), platform="linux",
         )
+
+        # Re-check the checkout fingerprints before the destination is written.
+        if source_digests:
+            stage_r3_source.verify_candidate_sources(identity, ROOT, host_source)
+        elif host_source_digest is not None and stage_r3_source.source_tree_digest(host_source) != host_source_digest:
+            raise RuntimeError("Patched NSH host sources changed during the build")
 
         # The destination is created only after build and source checks pass.
         try:

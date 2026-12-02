@@ -50,13 +50,13 @@ class TestDecodeICNS(unittest.TestCase):
             self.assertTrue(frames and frames[0] == PNG_1x1_BYTES)
 
     def test_decode_icns_skips_non_png_chunks(self):
-        # icns with ic07 PNG and ic11 JPEG chunk to be skipped
+        # icns with ic07 PNG and is32 (non-PNG) chunk to be skipped
         jpeg_bytes = b"\xff\xd8\xff\xe0"  # JPEG SOI marker
-        body = build_icns(PNG_1x1_BYTES, jpeg_bytes, types=[b"ic07", b"ic11"])
+        body = build_icns(PNG_1x1_BYTES, jpeg_bytes, types=[b"ic07", b"is32"])
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "r3-icon.icns"; p.write_bytes(body)
             frames = decode_icns_to_pngs(p)
-            # Only the PNG frame should be returned; JPEG ic11 chunk is skipped
+            # Only the PNG frame should be returned; the non-PNG is32 chunk is skipped
             self.assertEqual(len(frames), 1)
             self.assertEqual(frames[0], PNG_1x1_BYTES)
 
@@ -108,6 +108,9 @@ class TestStageAppDirLayout(unittest.TestCase):
 
             self.assertTrue((dst / "nsh-gpui-host").exists(), "nsh-gpui-host must exist")
             self.assertTrue((dst / "R3Code").exists(), "R3Code must exist")
+            self.assertTrue((dst / "AppRun").exists(), "AppRun must exist")
+            self.assertTrue((dst / "AppRun").stat().st_mode & 0o111, "AppRun must be executable")
+            self.assertIn("R3Code", (dst / "AppRun").read_text(), "AppRun must exec the R3Code launcher")
             self.assertTrue((dst / "nsh" / "bundle.nshc").exists(), "nsh/bundle.nshc must exist")
             self.assertTrue((dst / "nsh" / "app.json").exists(), "nsh/app.json must exist")
             self.assertTrue((dst / "nsh" / "capabilities.json").exists(), "nsh/capabilities.json must exist")

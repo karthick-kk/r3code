@@ -199,6 +199,85 @@ class TestRebuildR3AppImage(unittest.TestCase):
             self.assertTrue(str(output).endswith(".AppImage"), "output path must end with .AppImage")
             self.assertEqual(output.read_bytes(), b"AppImage-magic")
 
+    @patch("tools.rebuild_r3_appimage.stage_appdir", return_value=Path("/tmp/FakeAppDir"))
+    @patch("tools.rebuild_r3_appimage._download_appimagetool", return_value=Path("/tmp/fake-appimagetool"))
+    @patch("tools.rebuild_r3_appimage.build_identity.build_identity", return_value={"r3Version": "0.1.10", "r3Sha": "abc123def", "hostSourceTreeSha256": "hostdigest0", "hostBuiltFromSource": True})
+    @patch("tools.rebuild_r3_appimage.stage_python_runtime.stage_runtime")
+    @patch("tools.rebuild_r3_appimage.shutil.which", return_value="/usr/bin/nsh")
+    @patch("tools.rebuild_r3_appimage.build_theme.stage_theme_build", return_value={"light": "ocean", "dark": "ocean", "contrast": 100})
+    @patch("tools.rebuild_r3_appimage.build_theme.Sources", return_value=MagicMock())
+    @patch("tools.rebuild_r3_appimage.build_theme.normalize_request", return_value={"themeLight": "ocean", "themeDark": "ocean", "contrast": 100, "customThemes": [], "requestId": ""})
+    @patch("tools.rebuild_r3_appimage.select_build_theme", return_value={"themeLight": "ocean", "themeDark": "ocean", "contrast": 100, "customThemes": [], "requestId": ""})
+    @patch("tools.rebuild_r3_appimage.subprocess.run")
+    def test_python_metadata_is_linux_targeted(
+        self,
+        mock_subprocess,
+        mock_select_theme,
+        mock_normalize_request,
+        mock_sources,
+        mock_stage_theme_build,
+        mock_which,
+        mock_stage_runtime,
+        mock_build_identity,
+        mock_download_appimagetool,
+        mock_stage_appdir,
+    ):
+        """The Linux orchestrator validates the Python archive against the
+        nested linux.x86_64 digest by injecting platform/target onto the
+        metadata dict it hands to stage_runtime (not the flat darwin sha)."""
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            output = td / "R3Code-x86_64.AppImage"
+            fake_host = td / "nsh-gpui-host"
+            fake_host.write_bytes(b"--window-title--wait-for-ui")
+
+            fake_host_source = td / "host-source"
+            fake_host_source.mkdir(parents=True)
+            (fake_host_source / "crates/gpui").mkdir(parents=True)
+            (fake_host_source / "crates/gpui/Cargo.toml").write_text("[package]\nname = 'gpui'\n")
+            (fake_host_source / ".git").mkdir()
+            (fake_host_source / ".git/r3-prepared-host").write_text("e626a8dd8f8d8b277b9507cfd5ac74d0e67020f3\n")
+
+            python_archive = td / "cpython.tar.gz"
+            python_archive.write_bytes(b"fake-gzip")
+
+            captured = {}
+
+            def capture_stage_runtime(archive, destination, metadata):
+                captured["metadata"] = metadata
+                return destination / "python"
+
+            mock_stage_runtime.side_effect = capture_stage_runtime
+
+            def fake_pack_appdir(appdir, output_path, appimagetool):
+                Path(output_path).write_bytes(b"AppImage-magic")
+                return output_path
+
+            with patch("tools.rebuild_r3_appimage.pack_appdir", side_effect=fake_pack_appdir):
+                from tools.rebuild_r3_appimage import prepare_appimage
+                prepare_appimage(
+                    output=output,
+                    theme_request=td / "theme-last.json",
+                    host=fake_host,
+                    build_host=False,
+                    host_source=fake_host_source,
+                    rust_server=None,
+                    build_rust_server=False,
+                    python_archive=python_archive,
+                    default_theme=False,
+                    capture_source=False,
+                )
+
+            # stage_runtime was called with the linux-targeted metadata dict.
+            self.assertIn("metadata", captured, "stage_runtime must receive the Python metadata")
+            meta = captured["metadata"]
+            self.assertEqual(meta["platform"], "linux")
+            self.assertEqual(meta["target"], "x86_64")
+            # The nested linux digest is present in the shipped metadata file,
+            # so the lookup that stage_runtime performs will hit it.
+            self.assertIn("linux", meta)
+            self.assertEqual(meta["linux"]["x86_64"], "3288c54cea3db350052019b3f8b558dd8a3da8afa6fda573f5fd2bcb37635b4a")
+
 
 if __name__ == "__main__":
     unittest.main()
