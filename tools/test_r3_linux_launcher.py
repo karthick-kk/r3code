@@ -48,6 +48,7 @@ class LauncherTest(unittest.TestCase):
                 LAUNCHER_C,
                 "-o",
                 str(self.launcher_bin),
+                "-ldl",
             ],
             check=True,
         )
@@ -167,6 +168,66 @@ sys.exit(0)
 
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Could not start the local server", result.stderr)
+
+    def test_missing_webkit_fails_before_supervisor(self):
+        """Compile with a bogus WebKitGTK soname; assert exit nonzero, both
+        package names in stderr, and no supervisor spawned (no bootstrap file)."""
+        bogus_bin = self.root / "R3Code-bogus-webkit"
+        subprocess.run(
+            [
+                "clang",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-DR3_WEBKIT_SO=\"libnothere.so\"",
+                LAUNCHER_C,
+                "-o",
+                str(bogus_bin),
+                "-ldl",
+            ],
+            check=True,
+        )
+
+        env = os.environ.copy()
+        env["HOME"] = str(self.home)
+        result = subprocess.run(
+            [str(bogus_bin)], env=env, capture_output=True, text=True, timeout=30
+        )
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("libwebkitgtk-6.0-4", result.stderr)
+        self.assertIn("webkitgtk-6.0", result.stderr)
+        # No bootstrap file and no supervisor activity
+        self.assertFalse((self.home / ".t3codegpui" / "bootstrap").exists())
+        self.assertFalse((self.home / "supervisor-argv.json").exists())
+
+    def test_default_sonames_reach_supervisor(self):
+        """Default sonames (no -D overrides) must not die in the probes; the
+        supervisor path is reachable and the launch exits 0."""
+        supervisor = self.root / "r3_server_supervisor.py"
+        supervisor.write_text(
+            '''#!/usr/bin/env python3
+import os, sys, json
+with open(os.path.join(os.environ["HOME"], "supervisor-argv.json"), "w") as f:
+    json.dump(sys.argv, f)
+print("/tmp/dummy-bootstrap.json", flush=True)
+sys.exit(0)
+'''
+        )
+        supervisor.chmod(0o755)
+
+        host = self.root / "nsh-gpui-host"
+        host.write_text("#!/bin/sh\nexit 0\n")
+        host.chmod(0o755)
+
+        env = os.environ.copy()
+        env["HOME"] = str(self.home)
+        result = subprocess.run(
+            [str(self.launcher_bin)], env=env, capture_output=True, text=True, timeout=30
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.home / "supervisor-argv.json").exists())
 
 
 if __name__ == "__main__":

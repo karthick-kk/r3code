@@ -1,3 +1,4 @@
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -13,6 +14,16 @@
 
 #ifndef R3_BOOTSTRAP_TIMEOUT_MS
 #define R3_BOOTSTRAP_TIMEOUT_MS 120000
+#endif
+
+#ifndef R3_WEBKIT_SO
+#define R3_WEBKIT_SO "libwebkitgtk-6.0.so.4"
+#endif
+#ifndef R3_GTK_SO
+#define R3_GTK_SO "libgtk-4.so.1"
+#endif
+#ifndef R3_VULKAN_SO
+#define R3_VULKAN_SO "libvulkan.so.1"
 #endif
 
 static int64_t monotonic_ms(void) {
@@ -105,6 +116,34 @@ int main(void) {
         snprintf(python, sizeof(python), "%s/python/bin/python3.11", resolved) >= (int)sizeof(python) ||
         snprintf(rust_server, sizeof(rust_server), "%s/r3-server/t3code", resolved) >= (int)sizeof(rust_server) ||
         snprintf(supervisor, sizeof(supervisor), "%s/r3_server_supervisor.py", resolved) >= (int)sizeof(supervisor)) return 1;
+
+    /* Probe runtime dependencies before any fork/spawn so a half-installed
+       system gets an actionable error instead of a host that crashes later. */
+    void *webkit = dlopen(R3_WEBKIT_SO, RTLD_LAZY | RTLD_LOCAL);
+    if (!webkit) {
+        fprintf(stderr, "Missing WebKitGTK 6.0 runtime (need %s). Install: apt install libwebkitgtk-6.0-4 (Debian/Ubuntu) or pacman -S webkitgtk-6.0 (Arch)\n", R3_WEBKIT_SO);
+        return 1;
+    }
+    dlclose(webkit);
+
+    void *gtk = dlopen(R3_GTK_SO, RTLD_LAZY | RTLD_LOCAL);
+    if (!gtk) {
+        fprintf(stderr, "Missing GTK 4 runtime (need %s). Install: apt install libgtk-4-1 (Debian/Ubuntu) or pacman -S gtk4 (Arch)\n", R3_GTK_SO);
+        return 1;
+    }
+    dlclose(gtk);
+
+    void *vulkan = dlopen(R3_VULKAN_SO, RTLD_LAZY | RTLD_LOCAL);
+    if (!vulkan) {
+        fprintf(stderr, "Missing Vulkan runtime (need %s). Install: apt install libvulkan1 (Debian/Ubuntu) or pacman -S vulkan-icd-loader (Arch)\n", R3_VULKAN_SO);
+        return 1;
+    }
+    dlclose(vulkan);
+
+    if (access("/dev/fuse", F_OK) != 0) {
+        fprintf(stderr, "FUSE is required to mount the AppImage (missing /dev/fuse). Install: fuse3 libfuse2 (Debian/Ubuntu) or fuse2 fuse3 (Arch)\n");
+        return 1;
+    }
 
     unsetenv("T3GPUI_LOCAL_STARTUP_FAILED");
     if (!getenv("T3GPUI_BOOTSTRAP_FILE")) {
