@@ -63,7 +63,21 @@ def stage_runtime(archive: Path, destination: Path, metadata: dict) -> Path:
             seen.add(member.name)
             if member.issym():
                 target = PurePosixPath(member.linkname)
-                if target.is_absolute() or not target.parts or ".." in target.parts:
+                if target.is_absolute() or not target.parts:
+                    raise ValueError("Python runtime archive contains an unsafe link")
+                # Resolve the relative link against its own directory and
+                # reject only links that escape the python/ root. Relative ..
+                # that stays inside the tree (the python3 -> python3.11 bin
+                # links, and the ../x/y entries terminfo uses) is safe.
+                stack = list(path.parent.parts)
+                for part in target.parts:
+                    if part == "..":
+                        if len(stack) <= 1:
+                            raise ValueError("Python runtime archive contains an unsafe link")
+                        stack.pop()
+                    else:
+                        stack.append(part)
+                if stack[0] != "python":
                     raise ValueError("Python runtime archive contains an unsafe link")
                 links.add(path)
             elif not (member.isfile() or member.isdir()):

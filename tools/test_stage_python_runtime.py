@@ -39,6 +39,35 @@ class StagePythonRuntimeTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "unsafe link"):
                 stage_runtime(archive, root / "out", metadata)
 
+    def test_accepts_relative_symlink_within_root(self):
+        """The real standalone-CPython archive uses many relative `..` symlinks
+        that stay inside python/ (python3 -> python3.11, terminfo ../x/y).
+        These must extract without being flagged as unsafe."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            link = tarfile.TarInfo("python/bin/python3")
+            link.type = tarfile.SYMTYPE
+            link.linkname = "python3.11"
+            nested = tarfile.TarInfo("python/share/terminfo/1/1178")
+            nested.type = tarfile.SYMTYPE
+            nested.linkname = "../a/adm1178"
+            archive = root / "runtime.tar.gz"
+            metadata = self.make_archive(archive, link)
+            # Rebuild with both links (make_archive computes the hash, so
+            # add both in one archive).
+            with tarfile.open(archive, "w:gz") as tar:
+                for name in ("python/bin/python3.11", "python/lib/python3.11/LICENSE.txt",
+                             "python/share/terminfo/a/adm1178"):
+                    item = tarfile.TarInfo(name)
+                    item.size = 1
+                    tar.addfile(item, io.BytesIO(b"x"))
+                tar.addfile(link)
+                tar.addfile(nested)
+            metadata = {"archiveSha256": hashlib.sha256(archive.read_bytes()).hexdigest()}
+            runtime = stage_runtime(archive, root / "out", metadata)
+            self.assertTrue((runtime / "bin/python3").is_symlink())
+            self.assertTrue((runtime / "share/terminfo/1/1178").is_symlink())
+
     def test_rejects_linux_archive_digest_mismatch(self):
         meta = {"version": "3.11.18", "release": "20261110",
                 "archiveSha256": "0" * 64, "platform": "linux", "target": "x86_64"}

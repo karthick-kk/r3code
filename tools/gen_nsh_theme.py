@@ -12,15 +12,21 @@ flattening it, and only convert the colors NSH cannot parse itself.
 import json, re, sys, os
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-# The reference stylesheet. The generator reads it from the sibling t3code checkout (read only).
-DEFAULT_CSS = os.environ.get('T3_INDEX_CSS') or os.path.join(
-    os.path.dirname(os.path.abspath(__file__)), '..', '..', 't3code', 'apps', 'web', 'src', 'index.css')
+# The reference stylesheet. The generator reads it from the sibling T3code checkout (read only).
+# "T3code" (capital T): "t3code" does not exist on case-sensitive filesystems. T3_CHECKOUT lets a
+# worktree build point at the shared checkout, since this file's grandparent is the worktree.
+_CHECKOUT = os.environ.get('T3_CHECKOUT') or os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), '..', '..')
+DEFAULT_CSS = os.environ.get('T3_INDEX_CSS') or os.path.join(_CHECKOUT, 'T3code', 'apps', 'web', 'src', 'index.css')
 # gen_theme runs its CLI on import (it reads sys.argv[1] as the stylesheet path); borrow only its
-# colour parser and swallow the Rust it would print. Imported as a module, point it at the default.
+# colour parser and swallow the Rust it would print. Honor a caller-supplied css path (build_theme
+# sets sys.argv[1] before importing this module); otherwise — e.g. imported under unittest, whose
+# argv[1] is a test flag — fall back to the default.
 import contextlib  # noqa: E402
 import io  # noqa: E402
 _saved_argv = sys.argv
-sys.argv = [_saved_argv[0], _saved_argv[1] if __name__ == '__main__' and len(_saved_argv) > 1 else DEFAULT_CSS]
+_css_arg = _saved_argv[1] if len(_saved_argv) > 1 and _saved_argv[1].endswith('.css') else DEFAULT_CSS
+sys.argv = [_saved_argv[0], _css_arg]
 try:
     with contextlib.redirect_stdout(io.StringIO()):
         from gen_theme import parse_color, parse_mix  # noqa: E402
