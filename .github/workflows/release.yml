@@ -67,9 +67,13 @@ jobs:
       - name: Prepare pinned NSH host source
         run: |
           set -eux
-          # Reuse a cache-restored source instead of failing on an existing dir.
-          if [ ! -f build/nsh-host-sources/crates/gpui/Cargo.toml ]; then
-            python3 tools/prepare_nsh_host.py build/nsh-host-sources
+          # The orchestrator keys the host source by PATCHED_TREE; prepare into the
+          # same hash-keyed path so verify_prepared_host and the build agree.
+          HASH=$(python3 -c 'from tools.prepare_nsh_host import PATCHED_TREE; print(PATCHED_TREE)')
+          DEST="build/nsh-host-sources/${HASH}"
+          # Reuse a cache-restored/existing source instead of failing on an existing dir.
+          if [ ! -f "${DEST}/crates/gpui/Cargo.toml" ]; then
+            python3 tools/prepare_nsh_host.py "$DEST"
           fi
 
       - name: Build the pinned nsh CLI (used to compile the UI)
@@ -78,7 +82,8 @@ jobs:
           # nsh-cli is in the main workspace (only crates/gpui is excluded), so
           # build it from the prepared source. Its target dir is shared with the
           # host build the orchestrator runs next, so dependencies stay warm.
-          cd build/nsh-host-sources
+          HASH=$(python3 -c 'from tools.prepare_nsh_host import PATCHED_TREE; print(PATCHED_TREE)')
+          cd "build/nsh-host-sources/${HASH}"
           cargo build --locked --release -p nsh-cli --target-dir target
           sudo install -m 0755 target/release/nsh /usr/local/bin/nsh
 
