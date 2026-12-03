@@ -120,7 +120,14 @@ def prepare_appimage(
 
     # Host source resolution
     explicit_source = host_source is not None
-    host_source = host_source.resolve(strict=True) if host_source is not None else Path("build/nsh-host-sources") / prepare_nsh_host.PATCHED_TREE
+    # Absolute in both branches: the host build runs with cwd=host_source/crates/gpui,
+    # and a relative --target-dir would resolve against that cwd, burying the binary.
+    # The explicit source stays strict (fail fast on a bad path); the default tree
+    # is non-strict because prepare_host may create it just below.
+    if explicit_source:
+        host_source = host_source.resolve(strict=True)
+    else:
+        host_source = (Path("build/nsh-host-sources") / prepare_nsh_host.PATCHED_TREE).resolve()
     if build_host and not explicit_source and not host_source.exists():
         prepare_nsh_host.prepare_host(host_source)
     if build_host and not explicit_source:
