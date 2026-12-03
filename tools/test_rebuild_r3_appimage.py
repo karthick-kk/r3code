@@ -58,7 +58,7 @@ class TestPackAppDir(unittest.TestCase):
                 pack_appdir(appdir, output, Path("/tmp/appimagetool"))
 
             argv = mock_run.call_args[0][0]
-            self.assertEqual(argv, ["/tmp/appimagetool", str(appdir), str(output)])
+            self.assertEqual(argv, ["/tmp/appimagetool", "--appimage-extract-and-run", str(appdir), str(output)])
 
 
 class TestRebuildR3AppImage(unittest.TestCase):

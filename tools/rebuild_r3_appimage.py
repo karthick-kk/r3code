@@ -81,8 +81,12 @@ def select_build_theme(path: Path, *, default_theme: bool) -> dict:
 
 
 def pack_appdir(appdir: Path, output: Path, appimagetool: Path) -> Path:
-    """Run appimagetool to produce the final AppImage."""
-    subprocess.run([str(appimagetool), str(appdir), str(output)], check=True)
+    """Run appimagetool to produce the final AppImage.
+
+    Passes --appimage-extract-and-run: a container or build host without FUSE
+    (and no way to grant it) still packs; the output is identical.
+    """
+    subprocess.run([str(appimagetool), "--appimage-extract-and-run", str(appdir), str(output)], check=True)
     return output
 
 
