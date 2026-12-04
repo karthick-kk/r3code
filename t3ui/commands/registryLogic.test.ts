@@ -1,6 +1,6 @@
 import { expect, test } from "nsh/test";
 import { nshKeystroke } from "./keystroke";
-import { resolveCommand, type ActiveRule } from "./registry";
+import { handleKeystroke, registerCommand, registerKeystrokeFallback, resolveCommand, type ActiveRule } from "./registry";
 import { parseWhen, whenHolds } from "./whenClause";
 
 test("when-clauses evaluate identifiers, negation, and, or and parentheses", () => {
@@ -36,6 +36,23 @@ test("the newest rule whose when-clause holds wins", () => {
   expect(resolveCommand(rules, "mod+x", {})).toBeNull();
   const overridden = [...rules, rule("thread.next", "mod+n")];
   expect(resolveCommand(overridden, "mod+n", {})).toBe("thread.next");
+});
+
+test("a chord answers as the keymap answers it: its command, else the chord's fallback", () => {
+  const ran: string[] = [];
+  const removeCommand = registerCommand("sidebar.toggle", () => { ran.push("command"); });
+  const removeZoom = registerKeystrokeFallback("mod+plus", () => { ran.push("app zoom"); });
+  // The preview's zoom rule needs a focused preview: with none, the chord is the app zoom's.
+  expect(handleKeystroke("mod+plus")).toBe(true);
+  // A rule whose command takes the chord runs it, and the fallback behind it stays unused.
+  const removeOther = registerKeystrokeFallback("mod+b", () => { ran.push("fallback"); });
+  expect(handleKeystroke("mod+b")).toBe(true);
+  removeOther();
+  // Neither a command nor a fallback: nothing takes it.
+  expect(handleKeystroke("mod+j")).toBe(false);
+  removeCommand();
+  removeZoom();
+  expect(ran).toEqual(["app zoom", "command"]);
 });
 
 import { DEFAULT_KEYBINDING_RULES } from "./defaultKeybindings";

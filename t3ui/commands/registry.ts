@@ -154,6 +154,20 @@ export function dispatchKeystroke(keystroke: string): boolean {
   return command === null ? false : runCommand(command);
 }
 
+/**
+ * Answers a keystroke as its `keymap` binding does: the command its rule resolves to, else the chord's
+ * fallback (`registerKeystrokeFallback`). The composer's editor takes the key itself and passes the app's
+ * shortcuts on through here, so a chord does the same with and without that editor's focus.
+ */
+export function handleKeystroke(keystroke: string): boolean {
+  noteUserInput();
+  if (dispatchKeystroke(keystroke)) return true;
+  const fallback = keystrokeFallbacks.get(keystroke);
+  if (!fallback) return false;
+  fallback();
+  return true;
+}
+
 // --- binding ------------------------------------------------------------------
 
 const bound = new Map<string, () => void>();
@@ -198,7 +212,7 @@ function apply(wanted: Set<string>) {
   }
   for (const keystroke of wanted) {
     if (bound.has(keystroke)) continue;
-    try { bound.set(keystroke, keymap.bind(keystroke, () => { noteUserInput(); if (!dispatchKeystroke(keystroke)) keystrokeFallbacks.get(keystroke)?.(); })); } catch { /* a keystroke the platform keeps */ }
+    try { bound.set(keystroke, keymap.bind(keystroke, () => { handleKeystroke(keystroke); })); } catch { /* a keystroke the platform keeps */ }
   }
 }
 
