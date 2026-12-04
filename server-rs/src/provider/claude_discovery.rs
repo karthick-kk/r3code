@@ -251,7 +251,7 @@ pub(crate) fn discover(
     }
     let home = match entry["config"]["homePath"].as_str().filter(|v| !v.trim().is_empty()).map(super::instance::home_path).transpose() { Ok(home)=>home,Err(_)=>{ result["message"] = json!("Invalid Claude configuration directory."); return result; } };
     let continuation_home = home.clone().or_else(|| env.iter().find(|(k,v)|k=="CLAUDE_CONFIG_DIR" && !v.trim().is_empty()).map(|(_,v)|PathBuf::from(v.trim()))).or_else(||std::env::var("CLAUDE_CONFIG_DIR").ok().filter(|v|!v.trim().is_empty()).map(|v|PathBuf::from(v.trim()))).or_else(||std::env::var_os("HOME").map(|v|PathBuf::from(v).join(".claude")));
-    if let Some(path)=continuation_home { if let Ok(path)=std::path::absolute(path) {result["continuation"]=json!({"groupKey":format!("claude:home:{}",path.display())});} }
+    if let Some(path)=&continuation_home { if let Ok(path)=std::path::absolute(path) {result["continuation"]=json!({"groupKey":format!("claude:home:{}",path.display())});} }
     let build_command = |args: &[&str]| {
         let mut command = Command::new(&binary); command.current_dir(cwd).args(args).stdin(Stdio::null());
         for key in ["CLAUDECODE","CLAUDE_CODE_SESSION_ID","CLAUDE_CODE_HOST_SESSION_ID","CLAUDE_CODE_CHILD_SESSION","CLAUDE_CODE_SESSION_ATTENDED","CLAUDE_CODE_MESSAGING_SOCKET","CLAUDE_CODE_MESSAGING_TOKEN","CLAUDE_CODE_EXECPATH","CLAUDE_CODE_DESKTOP_APP_VERSION","CLAUDE_EFFORT","CLAUDE_PID","CLAUDE_AGENT_SDK_VERSION","ELECTRON_RUN_AS_NODE"] { command.env_remove(key); }
@@ -327,7 +327,155 @@ pub(crate) fn discover(
       Err(super::claude_capabilities::ProbeError::Failed) => result["message"]=json!("Claude Agent CLI failed while checking account status."),
       Err(super::claude_capabilities::ProbeError::TimedOut) => result["message"]=json!("Timed out after 25s while checking Claude account status."),
     }
+    // The stream-json initialize response reports built-in commands (like
+    // /compact) but not user-installed skills (~/.claude/skills/) or custom
+    // slash commands (~/.claude/commands/*.md). Scan the filesystem for both,
+    // mirroring what Claude Code itself reads at runtime.
+    let fs_skills = scan_claude_skills(&claude_skill_dirs(cwd, continuation_home.as_deref()));
+    let fs_commands = scan_claude_commands(&claude_command_dirs(cwd, continuation_home.as_deref()));
+    // Merge filesystem skills with any the probe reported (currently always []).
+    let mut all_skills = fs_skills;
+    if let Some(arr) = result["skills"].as_array() { all_skills.extend(arr.iter().cloned()); }
+    result["skills"] = json!(all_skills);
+    // Merge filesystem commands with the probe-reported built-in ones, deduping
+    // by name (case-insensitive); the filesystem version wins (checked first).
+    let mut all_commands = fs_commands;
+    if let Some(arr) = result["slashCommands"].as_array() {
+        for cmd in arr {
+            if let Some(name) = cmd["name"].as_str() {
+                if !all_commands.iter().any(|c| c["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(name))) {
+                    all_commands.push(cmd.clone());
+                }
+            }
+        }
+    }
+    result["slashCommands"] = json!(all_commands);
+    // Populate workspaceSnapshots so the client's per-cwd snapshot logic
+    // (workspaceSkills.ts) engages for Claude (already in supports_snapshot_for_cwd).
+    result["workspaceSnapshots"] = json!([{
+        "cwd": cwd.to_string_lossy(),
+        "checkedAt": checked,
+        "slashCommands": result["slashCommands"],
+        "slashCommandsPending": false,
+        "skills": result["skills"],
+    }]);
     result
+}
+
+/// Parse the YAML frontmatter of a markdown file (between `---` delimiters),
+/// returning the value of `key` if present. A simple line-based scan: the
+/// frontmatter in SKILL.md and command .md files is flat `key: value` pairs.
+fn frontmatter_value(text: &str, key: &str) -> Option<String> {
+    let prefix = format!("{key}:");
+    let mut in_frontmatter = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed == "---" {
+            if in_frontmatter { break; }
+            in_frontmatter = true;
+            continue;
+        }
+        if !in_frontmatter { continue; }
+        if let Some(rest) = line.strip_prefix(&prefix) {
+            let value = rest.trim().trim_matches('"').trim();
+            if !value.is_empty() { return Some(value.to_owned()); }
+        }
+    }
+    None
+}
+
+/// The frontmatter of a markdown file, read at most `MAX` bytes: a skill's
+/// frontmatter is at the top, and discovery must not read a large skill body
+/// (some SKILL.md files are tens of KB) on every config fetch.
+fn read_frontmatter(path: &Path) -> Option<String> {
+    use std::io::Read as _;
+    const MAX: u64 = 64 * 1024;
+    let file = std::fs::File::open(path).ok()?;
+    let mut text = String::new();
+    file.take(MAX).read_to_string(&mut text).ok()?;
+    Some(text)
+}
+
+/// The skill directories to scan, in priority order (a project-local skill
+/// wins over a user one with the same name, which wins over `~/.agents/`):
+/// `<cwd>/.claude/skills`, then `<claude home>/skills` (CLAUDE_CONFIG_DIR or
+/// `~/.claude`), then `~/.agents/skills` (shared across agent tools).
+fn claude_skill_dirs(cwd: &Path, claude_home: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    dirs.push(cwd.join(".claude").join("skills"));
+    if let Some(home) = claude_home {
+        dirs.push(home.join("skills"));
+    } else if let Some(h) = std::env::var_os("HOME") {
+        dirs.push(PathBuf::from(h).join(".claude").join("skills"));
+    }
+    if let Some(h) = std::env::var_os("HOME") {
+        dirs.push(PathBuf::from(h).join(".agents").join("skills"));
+    }
+    dirs
+}
+
+/// The command directories to scan, in priority order: `<cwd>/.claude/commands`,
+/// then `<claude home>/commands` (CLAUDE_CONFIG_DIR or `~/.claude/commands`).
+fn claude_command_dirs(cwd: &Path, claude_home: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    dirs.push(cwd.join(".claude").join("commands"));
+    if let Some(home) = claude_home {
+        dirs.push(home.join("commands"));
+    } else if let Some(h) = std::env::var_os("HOME") {
+        dirs.push(PathBuf::from(h).join(".claude").join("commands"));
+    }
+    dirs
+}
+
+/// Scan skill directories for subdirectories containing a `SKILL.md` with YAML
+/// frontmatter. Claude's stream-json `initialize` response does not report
+/// user-installed skills; this mirrors what Claude Code itself reads at
+/// runtime. Each skill has `{name, path, enabled, description?}` — the shape
+/// the client's `parseSkills` (`providerCatalog.ts`) expects.
+fn scan_claude_skills(dirs: &[PathBuf]) -> Vec<Value> {
+    let mut skills = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for dir in dirs {
+        let entries = match std::fs::read_dir(dir) { Ok(e) => e, Err(_) => continue };
+        for entry in entries.flatten() {
+            let skill_dir = entry.path();
+            let skill_md = skill_dir.join("SKILL.md");
+            if !skill_md.is_file() { continue; }
+            let text = match read_frontmatter(&skill_md) { Some(t) => t, None => continue };
+            let name = frontmatter_value(&text, "name")
+                .unwrap_or_else(|| entry.file_name().to_string_lossy().into_owned());
+            if !seen.insert(name.to_lowercase()) { continue; }
+            let mut skill = json!({"name": name, "path": skill_dir.to_string_lossy(), "enabled": true});
+            if let Some(desc) = frontmatter_value(&text, "description") { skill["description"] = json!(desc); }
+            skills.push(skill);
+        }
+    }
+    skills
+}
+
+/// Scan command directories for `*.md` custom slash commands. Claude's
+/// stream-json `initialize` reports built-in commands (like `/compact`) but
+/// not the user's custom `.md` command files. Each command has
+/// `{name, description?}` where `name` is the filename without `.md`
+/// (e.g. `plannotator-annotate.md` → `plannotator-annotate`).
+fn scan_claude_commands(dirs: &[PathBuf]) -> Vec<Value> {
+    let mut commands = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for dir in dirs {
+        let entries = match std::fs::read_dir(dir) { Ok(e) => e, Err(_) => continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("md") { continue; }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else { continue };
+            if !seen.insert(stem.to_lowercase()) { continue; }
+            let mut cmd = json!({"name": stem});
+            if let Some(text) = read_frontmatter(&path) {
+                if let Some(desc) = frontmatter_value(&text, "description") { cmd["description"] = json!(desc); }
+            }
+            commands.push(cmd);
+        }
+    }
+    commands
 }
 
 #[cfg(all(test,unix))]
@@ -411,5 +559,91 @@ done
         let unknown=discover(&dir,"work",&entry("not-json"),Some(&settings_path),Some(&store)); assert_eq!(unknown["auth"]["status"],"unknown"); assert_eq!(unknown["status"],"warning");
         let missing=discover(&dir,"work",&entry("{}"),Some(&settings_path),None); assert_eq!(missing["installed"],false); assert!(!missing.to_string().contains("private-key"));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn scans_skills_from_frontmatter_and_dedupes_by_name() {
+        let root = std::env::temp_dir().join(format!("t3-claude-skills-{}", uuid::Uuid::new_v4()));
+        let cwd = root.join("project"); std::fs::create_dir_all(&cwd).unwrap();
+        let home = root.join("home"); std::fs::create_dir_all(&home).unwrap();
+        let agents = root.join("agents"); std::fs::create_dir_all(&agents).unwrap();
+
+        // Project skill (highest priority).
+        let project_skill = cwd.join(".claude/skills/project-skill");
+        std::fs::create_dir_all(&project_skill).unwrap();
+        std::fs::write(project_skill.join("SKILL.md"), "---\nname: project-skill\ndescription: A project skill.\n---\n# Body\n").unwrap();
+
+        // User skill under the home's skills/.
+        let user_skill = home.join("skills/user-skill");
+        std::fs::create_dir_all(&user_skill).unwrap();
+        std::fs::write(user_skill.join("SKILL.md"), "---\nname: user-skill\ndescription: A user skill.\n---\n").unwrap();
+
+        // The same name in ~/.agents/skills is shadowed by the user one.
+        let agents_skill = agents.join("user-skill");
+        std::fs::create_dir_all(&agents_skill).unwrap();
+        std::fs::write(agents_skill.join("SKILL.md"), "---\nname: user-skill\ndescription: Duplicate.\n---\n").unwrap();
+
+        // A directory without SKILL.md is ignored.
+        std::fs::create_dir_all(home.join("skills/empty")).unwrap();
+
+        // Explicit dirs: the scanner itself is hermetic (the real ~/.agents
+        // skills must not leak into a test).
+        let skills = scan_claude_skills(&[cwd.join(".claude/skills"), home.join("skills"), agents.clone()]);
+        let names: Vec<&str> = skills.iter().filter_map(|s| s["name"].as_str()).collect();
+        assert_eq!(names, vec!["project-skill", "user-skill"]);
+        assert_eq!(skills[0]["description"], "A project skill.");
+        assert_eq!(skills[1]["description"], "A user skill.");
+        assert_eq!(skills[0]["enabled"], true);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn skill_dirs_try_the_project_before_the_user_home() {
+        let root = std::env::temp_dir().join(format!("t3-claude-dirs-{}", uuid::Uuid::new_v4()));
+        let cwd = root.join("project"); std::fs::create_dir_all(&cwd).unwrap();
+        let home = root.join("home");
+        let dirs = claude_skill_dirs(&cwd, Some(&home));
+        assert_eq!(dirs[0], cwd.join(".claude/skills"));
+        assert_eq!(dirs[1], home.join("skills"));
+        let commands = claude_command_dirs(&cwd, Some(&home));
+        assert_eq!(commands[0], cwd.join(".claude/commands"));
+        assert_eq!(commands[1], home.join("commands"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn scans_commands_from_md_filenames_and_dedupes() {
+        let root = std::env::temp_dir().join(format!("t3-claude-commands-{}", uuid::Uuid::new_v4()));
+        let cwd = root.join("project"); std::fs::create_dir_all(&cwd).unwrap();
+        let home_commands = root.join("commands"); std::fs::create_dir_all(&home_commands).unwrap();
+
+        // A project command.
+        std::fs::create_dir_all(cwd.join(".claude/commands")).unwrap();
+        std::fs::write(cwd.join(".claude/commands/project-cmd.md"), "---\ndescription: A project command.\n---\nBody\n").unwrap();
+
+        // A user command with the same stem as the project one — the project wins.
+        std::fs::write(home_commands.join("project-cmd.md"), "---\ndescription: Shadowed.\n---\n").unwrap();
+        std::fs::write(home_commands.join("user-cmd.md"), "---\ndescription: A user command.\n---\n").unwrap();
+
+        // Non-markdown files are ignored.
+        std::fs::write(home_commands.join("notes.txt"), "not a command").unwrap();
+
+        let commands = scan_claude_commands(&[cwd.join(".claude/commands"), home_commands.clone()]);
+        let names: Vec<&str> = commands.iter().filter_map(|c| c["name"].as_str()).collect();
+        assert_eq!(names, vec!["project-cmd", "user-cmd"]);
+        assert_eq!(commands[0]["description"], "A project command.");
+        assert_eq!(commands[1]["description"], "A user command.");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn frontmatter_value_extracts_quoted_and_unquoted_values() {
+        let text = "---\nname: anatomy\ndescription: \"Quoted: value\"\nlicense: MIT\n---\nBody: not frontmatter\n";
+        assert_eq!(frontmatter_value(text, "name").as_deref(), Some("anatomy"));
+        assert_eq!(frontmatter_value(text, "description").as_deref(), Some("Quoted: value"));
+        assert_eq!(frontmatter_value(text, "license").as_deref(), Some("MIT"));
+        // A key outside the frontmatter is not matched.
+        assert_eq!(frontmatter_value(text, "Body"), None);
+        assert_eq!(frontmatter_value("no frontmatter here", "name"), None);
     }
 }
