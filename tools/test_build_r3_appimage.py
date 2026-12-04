@@ -99,11 +99,22 @@ class TestStageAppDirLayout(unittest.TestCase):
             identity_dict = json.loads(identity_file.read_text())
             icon = td / "r3-icon.icns"; icon.write_bytes(build_icns(PNG_1x1_BYTES))
 
+            # The theme supervisor reads index.css and themePalettes.ts from
+            # the theme/ directory at runtime; stage_appdir copies them from a
+            # T3code checkout. Create a minimal fake checkout so the test does
+            # not depend on the real sibling checkout.
+            checkout = td / "T3code"
+            (checkout / "apps" / "web" / "src").mkdir(parents=True)
+            (checkout / "packages" / "shared" / "src").mkdir(parents=True)
+            (checkout / "apps" / "web" / "src" / "index.css").write_text("/* css */")
+            (checkout / "packages" / "shared" / "src" / "themePalettes.ts").write_text("// palettes")
+
             version = "0.1.10"; platform = "linux"
 
             result = stage_appdir(
                 ui, host, launcher, rust_server, python_runtime,
-                theme_meta, identity_dict, icon, dst, version, platform
+                theme_meta, identity_dict, icon, dst, version, platform,
+                checkout=checkout
             )
 
             self.assertTrue((dst / "nsh-gpui-host").exists(), "nsh-gpui-host must exist")
@@ -122,6 +133,8 @@ class TestStageAppDirLayout(unittest.TestCase):
             self.assertTrue((dst / "r3-server" / "t3code").exists(), "r3-server/t3code must exist")
             self.assertTrue((dst / "python" / "bin" / "python3.11").exists(), "python/bin/python3.11 must exist")
             self.assertTrue((dst / "theme" / "r3_theme_supervisor.py").exists(), "theme/r3_theme_supervisor.py must exist")
+            self.assertTrue((dst / "theme" / "index.css").exists(), "theme/index.css must exist (reference theme source)")
+            self.assertTrue((dst / "theme" / "themePalettes.ts").exists(), "theme/themePalettes.ts must exist (reference theme source)")
             self.assertTrue((dst / "r3_server_supervisor.py").exists(), "r3_server_supervisor.py at root must exist")
             self.assertTrue((dst / ".DirIcon").exists(), ".DirIcon must exist")
             self.assertTrue((dst / "r3-icon.png").exists(), "r3-icon.png must exist")

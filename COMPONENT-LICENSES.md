@@ -83,6 +83,12 @@ Extracted from the upstream app or its icon set; names and shapes are upstream's
   themselves are R3's; the token vocabulary and JSON schema are upstream's, so
   the file is held as T3-derived to be safe. If the colour data is confirmed
   R3-original, this file may move to AGPL with the schema documented instead.
+- `theme/index.css` and `theme/themePalettes.ts`, staged into every bundle by
+  the build (`Resources/theme` on macOS, `theme/` in the Linux AppDir) —
+  copied verbatim at build time from upstream `apps/web/src/index.css` and
+  `packages/shared/src/themePalettes.ts` by `tools/build_r3_app.py` and
+  `tools/build_r3_appimage.py`; the theme helper reads them for live theme
+  requests.
 
 ### Fonts
 

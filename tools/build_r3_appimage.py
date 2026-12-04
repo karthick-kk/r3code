@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import struct
 from pathlib import Path
@@ -64,7 +65,8 @@ def _largest_frame(frames: list[bytes]) -> bytes:
 def stage_appdir(
     ui: Path, host: Path, launcher: Path, rust_server: Path | None,
     python_runtime: Path | None, theme_meta: Path, identity: dict | None,
-    icon: Path, dst: Path, version: str, platform: str
+    icon: Path, dst: Path, version: str, platform: str,
+    checkout: Path | None = None
 ) -> Path:
     """Stage the flat Linux AppDir at dst."""
     dst = dst.absolute()
@@ -120,6 +122,24 @@ def stage_appdir(
     theme_resources = dst / "theme"; theme_resources.mkdir()
     for name in ("r3_theme_supervisor.py", "build_theme.py", "gen_nsh_theme.py", "gen_theme.py"):
         shutil.copy2(ROOT / "tools" / name, theme_resources / name)
+    # The reference theme sources (index.css tokens + built-in palettes) the
+    # theme supervisor reads at runtime: r3_theme_supervisor.py sets
+    # T3_INDEX_CSS and T3_THEME_PALETTES to HERE/index.css and
+    # HERE/themePalettes.ts. Without these, every live theme apply fails with
+    # "Cannot read the reference theme sources". The macOS builder
+    # (build_r3_app.py:108-109) stages them; this is the Linux equivalent.
+    # T3_CHECKOUT resolves a worktree build (whose ROOT.parent has no checkout)
+    # to the shared one; build_theme.py uses the same variable.
+    checkout = checkout or Path(os.environ.get("T3_CHECKOUT") or ROOT.parent / "T3code")
+    css_src = checkout / "apps" / "web" / "src" / "index.css"
+    palettes_src = checkout / "packages" / "shared" / "src" / "themePalettes.ts"
+    if not css_src.is_file() or not palettes_src.is_file():
+        raise FileNotFoundError(
+            f"Reference theme sources not found at {checkout}. "
+            "Clone the T3code checkout (sibling of the repo) or set T3_CHECKOUT."
+        )
+    shutil.copy2(css_src, theme_resources / "index.css")
+    shutil.copy2(palettes_src, theme_resources / "themePalettes.ts")
     shutil.copy2(ROOT / "tools" / "r3_server_supervisor.py", dst / "r3_server_supervisor.py")
 
     if identity is not None:
