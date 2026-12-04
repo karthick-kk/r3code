@@ -203,6 +203,11 @@ int main(void) {
             setenv("WEBKIT_DISABLE_DMABUF_RENDERER", "1", 0);
         }
     }
+    /* Display scaling: do not touch it. GPUI's X11 backend reads Xft.dpi
+       (which Wayland compositors set to 96 * fractional scale for Xwayland
+       clients) and renders at that scale, matching native apps. An explicit
+       GPUI_X11_SCALE_FACTOR set by the user always wins for a manual
+       override. */
     execv(host, args);
     perror("Could not launch R3 Code");
     return 1;
