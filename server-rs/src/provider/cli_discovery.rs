@@ -335,6 +335,58 @@ fn probe_generic_cli(driver: &str, entry: &Value, home: Option<&str>, provider: 
     apply_binary_probe(provider, resolved, raw);
 }
 
+/// Parse `kiro-cli chat --list-models --format json` into picker model
+/// entries (`slug`/`name`, the default flagged). Empty when the output has no
+/// usable models, so the caller can fall back.
+fn parse_kiro_models(text: &str) -> Vec<Value> {
+    let Ok(value) = serde_json::from_str::<Value>(text) else {
+        return Vec::new();
+    };
+    let default = value["default_model"].as_str().unwrap_or("auto");
+    value["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|model| {
+            let slug = model["model_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?;
+            let name = model["model_name"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(slug);
+            let mut entry = json!({"slug": slug, "name": name, "isCustom": false});
+            if slug == default {
+                entry["isDefault"] = json!(true);
+            }
+            Some(entry)
+        })
+        .collect()
+}
+
+/// Kiro's models come from the CLI itself (`chat --list-models`); without
+/// them the model picker has nothing to list for an otherwise ready provider.
+/// `auto` is always offered as the fallback, matching `refresh_kiro_defaults`.
+fn probe_kiro(entry: &Value, home: Option<&str>, provider: &mut Value) {
+    probe_generic_cli("kiro", entry, home, provider);
+    if provider["installed"] != true {
+        return;
+    }
+    let configured = entry["config"]["binaryPath"].as_str();
+    let models = resolve_binary(configured, default_binary("kiro"), home)
+        .and_then(|bin| cached_probe(&bin, &["chat", "--list-models", "--format", "json"]))
+        .filter(|(success, _)| *success)
+        .map(|(_, text)| parse_kiro_models(&text))
+        .unwrap_or_default();
+    provider["models"] = if models.is_empty() {
+        json!([{"slug": "auto", "name": "auto", "isCustom": false, "isDefault": true}])
+    } else {
+        json!(models)
+    };
+}
+
 fn probe_antigravity(
     id: &str,
     entry: &Value,
@@ -544,7 +596,8 @@ pub(crate) fn discover(
         "cursor" => probe_cursor(settings_path, id, home.as_deref(), &mut provider),
         "opencode" => probe_opencode(entry, home.as_deref(), &mut provider),
         "acpRegistry" => probe_acp_registry(entry, home.as_deref(), settings_path, &mut provider),
-        "grok" | "kiro" | "pi" => probe_generic_cli(&driver, entry, home.as_deref(), &mut provider),
+        "kiro" => probe_kiro(entry, home.as_deref(), &mut provider),
+        "grok" | "pi" => probe_generic_cli(&driver, entry, home.as_deref(), &mut provider),
         _ => unreachable!("checked against SUPPORTED above"),
     }
     if provider["installed"] == true {
@@ -586,6 +639,42 @@ mod tests {
         assert_eq!(provider["status"], "ready");
         assert_eq!(provider["version"], "grok-cli 1.4.0");
         assert_eq!(provider["driver"], "grok");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn kiro_lists_models_from_the_cli() {
+        let dir = std::env::temp_dir().join(format!("t3-cli-discovery-kiro-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let body = r#"#!/bin/sh
+case "$1" in
+  --version) echo "kiro-cli 2.30.0" ;;
+  chat) echo '{"models":[{"model_name":"auto","model_id":"auto"},{"model_name":"claude-opus-5.5","model_id":"claude-opus-5.5"}],"default_model":"auto"}' ;;
+esac
+"#;
+        let bin = fake_bin(&dir, "fake-kiro", body);
+        let entry = json!({"driver":"kiro","config":{"binaryPath":bin}});
+        let provider = discover(Path::new("/"), "kiro", &entry, None, None);
+        assert_eq!(provider["status"], "ready");
+        let models = provider["models"].as_array().unwrap();
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0]["slug"], "auto");
+        assert_eq!(models[0]["isDefault"], true);
+        assert_eq!(models[1]["slug"], "claude-opus-5.5");
+        assert!(models[1].get("isDefault").is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn kiro_falls_back_to_auto_when_listing_fails() {
+        let dir = std::env::temp_dir().join(format!("t3-cli-discovery-kiro-fb-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let body = "#!/bin/sh\ncase \"$1\" in\n  --version) echo kiro-cli 2.30.0 ;;\n  *) echo not json ;;\nesac\n";
+        let bin = fake_bin(&dir, "fake-kiro", body);
+        let entry = json!({"driver":"kiro","config":{"binaryPath":bin}});
+        let provider = discover(Path::new("/"), "kiro", &entry, None, None);
+        assert_eq!(provider["status"], "ready");
+        assert_eq!(provider["models"], json!([{"slug":"auto","name":"auto","isCustom":false,"isDefault":true}]));
         std::fs::remove_dir_all(&dir).ok();
     }
 
