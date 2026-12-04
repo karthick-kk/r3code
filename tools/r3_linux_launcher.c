@@ -49,7 +49,11 @@ static int start_server(const char *rust_runtime, const char *python,
         close(output[1]);
         int null_fd = open("/dev/null", O_RDWR);
         if (null_fd >= 0) { dup2(null_fd, STDIN_FILENO); dup2(null_fd, STDERR_FILENO); if (null_fd > 2) close(null_fd); }
-        execl(python, "python3", "-I", "-S", "-B", supervisor,
+        /* Fall back to the system Python when the bundled runtime is absent
+           (AppImage built without --python-archive). The theme supervisor
+           below uses the same fallback for its helper process. */
+        const char *interpreter = access(python, X_OK) == 0 ? python : "/usr/bin/python3";
+        execl(interpreter, "python3", "-I", "-S", "-B", supervisor,
               "--runtime", rust_runtime,
               "--data-dir", data,
               "--bootstrap-dir", bootstrap,
