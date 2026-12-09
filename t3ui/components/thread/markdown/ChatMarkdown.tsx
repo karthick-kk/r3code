@@ -645,14 +645,25 @@ function MarkdownFlow(props: { nodes: () => RenderNode[]; root?: boolean; env: M
   const gaps = () => (props.root ? rootGaps(props.nodes().map((node) => node.flow)) : flowOf(props.nodes().map((node) => node.flow)).gaps);
   const entries = () => props.nodes().map((node, index) => ({ node, index }));
   const last = () => props.nodes().length - 1;
+  // The whole text is re-parsed every token, so this last block's style expression re-evaluates on
+  // every token. enterStyle() there restarts the 600ms opacity fade from zero each time, leaving
+  // the streaming block faint and pulsing. Play it only when a block is actually inserted (the
+  // block count grew), matching the web reference's fade-on-insert.
+  let seenBlocks = 0;
   return (
     <View class="min-w-0">
       <Each of={entries()} key="index">
-        {(entry) => (
-          <View class="min-w-0" style={[{ marginTop: gaps()[entry().index] ?? 0 }, untracked(() => props.streaming?.()) && entry().index === last() ? enterStyle(streamingBlockFadeIn) : null]}>
-            <MarkdownNode node={() => entry().node} env={props.env} />
-          </View>
-        )}
+        {(entry) => {
+          const isLast = entry().index === last();
+          const count = props.nodes().length;
+          const inserted = isLast && count > seenBlocks;
+          if (isLast) seenBlocks = count;
+          return (
+            <View class="min-w-0" style={[{ marginTop: gaps()[entry().index] ?? 0 }, untracked(() => props.streaming?.()) && inserted ? enterStyle(streamingBlockFadeIn) : null]}>
+              <MarkdownNode node={() => entry().node} env={props.env} />
+            </View>
+          );
+        }}
       </Each>
     </View>
   );

@@ -1,4 +1,4 @@
-import { Clipboard, effect, signal, Text, untracked, View, windowSize } from "nsh";
+import { Clipboard, computed, effect, signal, Text, untracked, View, windowSize } from "nsh";
 import { FadeScroll, fadeGradientStyle, resolveFadeColor } from "../../FadeScroll";
 import { tokenAlpha } from "../../composer/tokenColor";
 import { noteUserInput } from "../../userActivity";
@@ -296,7 +296,9 @@ export function LiveWorkRow(props: Parameters<typeof LiveWorkRowInner>[0]) {
 
 function LiveWorkRowInner(props: { row: () => LiveRow; expandedActivity: () => Record<string, boolean>; onToggle: (id: string) => void }) {
   const row = props.row;
-  const expanded = () => Boolean(props.expandedActivity()[row().groupId]);
+  // Primitive computed: a streaming write that replaces the row object (same groupId) must not
+  // recreate the expanded-content branch and restart the items' shimmer.
+  const expanded = computed(() => Boolean(props.expandedActivity()[row().groupId]));
   const thoughtLine = () => {
     const thought = row().thought;
     return thought && !expanded() ? liveThoughtLine(thought.detail) : "";
