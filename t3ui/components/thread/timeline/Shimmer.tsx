@@ -5,6 +5,8 @@ import { tokenOver } from "../../composer/tokenColor";
 const BAND = 72;
 const STEPS = 30;
 const STEP_MS = 73;
+// Peak blend below 1: a full-foreground band read as a flash on dark backgrounds.
+const PEAK_BLEND = 0.5;
 
 export function shimmerCenter(step: number, width: number): number {
   return -BAND / 2 + ((width + BAND) * (step % STEPS)) / STEPS;
@@ -29,7 +31,7 @@ export function ShimmerText(props: { text: () => string; active: () => boolean; 
     <View class="min-w-0 shrink" onLayout={(event) => width.set(event.bounds.size.width)}>
       <Text class={`${props.class ?? ""} truncate text-muted-foreground ${props.tabular ? "tabular-nums" : ""}`} accessibilityLabel={props.active() ? "Working shimmer" : undefined}>
         {props.active() ? Array.from(props.text()).map((character, index, chars) => (
-          <Text style={{ color: tokenOver("foreground", "muted-foreground", shimmerStrength(index, chars.length, step(), width() || chars.length * 7)) }}>{character}</Text>
+          <Text style={{ color: tokenOver("foreground", "muted-foreground", shimmerStrength(index, chars.length, step(), width() || chars.length * 7) * PEAK_BLEND) }}>{character}</Text>
         )) : props.text()}
       </Text>
     </View>
