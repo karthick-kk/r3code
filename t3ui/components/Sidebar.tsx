@@ -258,9 +258,16 @@ export function Sidebar() {
     const next = sidebarSections();
     return { ...next, pinned: stablePinned("", next.pinned), loose: stableLoose("", next.loose), working: stableWorking("", next.working), snoozed: stableSnoozed("", next.snoozed), settled: stableSettled("", next.settled) };
   });
-  // Keep the conditional independent of row updates: otherwise each streamed
-  // shell event can tear down and recreate the entire working shelf.
+  // Shelf conditionals must end in a primitive computed: nsh recreates a JSX branch whenever a
+  // condition's dependency is written, even when the boolean stays the same, and each streamed
+  // shell event rewrites these signals (a side-chat update rebuilds its project's record). A
+  // direct read (allProjects().length > 0) therefore tears down and recreates the whole shelf —
+  // and with it every row's enter animation — on every event. hasWorking has always been the
+  // exception; the rest join it.
+  const hasProjects = computed(() => allProjects().length > 0);
   const hasWorking = computed(() => sections().working.length > 0);
+  const hasSnoozed = computed(() => sections().snoozed.length > 0);
+  const hasHiddenSettled = computed(() => hiddenSettledCount(sections()) > 0);
   const totalThreads = () => {
     const current = sections();
     return current.pinned.length + current.loose.length + current.working.length + current.snoozed.length + current.settled.length +
@@ -339,7 +346,7 @@ export function Sidebar() {
           ) : null}
         </View>
         <View class="flex-row items-center">
-          {allProjects().length > 0 ? (
+          {hasProjects() ? (
             <>
               <ProjectScopeMenu />
               <HeaderButton label="Add project" icon="folder-plus" onPress={openAddProjectPalette} />
@@ -420,7 +427,7 @@ export function Sidebar() {
           {hasWorking() ? (
             <WorkingShelf sections={sections} row={row} />
           ) : null}
-          {sections().snoozed.length > 0 ? (
+          {hasSnoozed() ? (
             <>
               <SidebarSectionHeader
                 label="Snoozed"
@@ -434,7 +441,7 @@ export function Sidebar() {
               </MotionEach>
             </>
           ) : null}
-          {allProjects().length > 0 ? (
+          {hasProjects() ? (
             <View class="gap-px" {...dropZone("settled")}>
               <SidebarSectionHeader
                 label="Settled"
@@ -449,7 +456,7 @@ export function Sidebar() {
               <MotionEach of={() => visibleSettled(sections())} key={(t) => t.id}>
                 {(thread) => row(thread, "slim")}
               </MotionEach>
-              {hiddenSettledCount(sections()) > 0 ? (
+              {hasHiddenSettled() ? (
                 <SidebarShowMore
                   label={olderSettledStatus() === "pending" ? "Loading" : olderSettledStatus() === "failed" ? "Could not load older threads. Retry" : `Show ${Math.min(hiddenSettledCount(sections()), SETTLED_TAIL_PAGE_COUNT)} more`}
                   disabled={olderSettledStatus() === "pending"}
