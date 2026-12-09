@@ -61,6 +61,18 @@ pub fn create_project_ordered(
     event_id: &str,
     now: &str,
 ) -> Result<CommitResult, ProjectCommitError> {
+    create_project_ordered_with_folders(bus, command, &[], event_id, now)
+}
+
+/// `create_project_ordered` for a project that tracks folders besides its own. The created
+/// event carries `trackedFolders` only when there are some, as upstream's does.
+pub fn create_project_ordered_with_folders(
+    bus: &EventBus,
+    command: CreateProject<'_>,
+    tracked_folders: &[serde_json::Value],
+    event_id: &str,
+    now: &str,
+) -> Result<CommitResult, ProjectCommitError> {
     bus.commit_with(|tx| {
         let command_id = command.command_id;
         let project_id = command.project_id;
@@ -89,7 +101,12 @@ pub fn create_project_ordered(
             exists,
             workspace_owner.as_deref(),
         ) {
-            Ok(event) => event,
+            Ok(mut event) => {
+                if !tracked_folders.is_empty() {
+                    event.payload["trackedFolders"] = serde_json::Value::from(tracked_folders);
+                }
+                event
+            }
             Err(rejection) => {
                 let receipt = commit_rejected_tx(
                     tx,
@@ -199,6 +216,9 @@ pub fn commit_project_event_tx(
                 .filter(|v| !v.is_null())
                 .map(|v| v.to_string());
             tx.execute("INSERT INTO projection_projects (project_id,title,workspace_root,scripts_json,created_at,updated_at,deleted_at,default_model_selection_json,favicon_path,project_icon_json,auto_pull) VALUES (?1,?2,?3,?4,?5,?6,NULL,?7,NULL,NULL,0)",params![event.stream_id,text("title")?,text("workspaceRoot")?,scripts,text("createdAt")?,text("updatedAt")?,selection])?;
+            if let Some(folders) = payload.get("trackedFolders").filter(|v| v.is_array()) {
+                tx.execute("UPDATE projection_projects SET tracked_folders_json=?2 WHERE project_id=?1", params![event.stream_id, folders.to_string()])?;
+            }
         }
         "project.deleted" => {
             let deleted_at = payload

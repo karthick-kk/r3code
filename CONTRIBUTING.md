@@ -12,10 +12,15 @@ nsh test t3ui/path/to/affected.test.tsx   # one path per invocation
 nsh check t3ui/App.tsx
 cargo test --workspace
 python3 -m unittest discover -s tools -t . -p 'test_*.py'   # from the root
+python3 -m unittest tools.test_build_r3_appimage -v
+python3 -m unittest tools.test_r3_linux_launcher -v
+python3 -m unittest tools.test_r3_linux_boot -v   # opt-in; set T3GPUI_RUN_LINUX_BOOT=1
 ```
 
 Run the Python tool tests from the repository root: a few import `tools.*`
-packages and fail from inside `tools/`.
+packages and fail from inside `tools/`. The Linux boot smoke test
+(`tools.test_r3_linux_boot`) is gated behind `T3GPUI_RUN_LINUX_BOOT=1` and is
+skipped otherwise.
 
 Choose checks appropriate to the affected code. For visual changes, compare the running builds at the same size, theme, settings and data where possible; report when a check cannot be performed. Do not describe a source test as visual acceptance. The rebuild script stages a bundle without launching it.
 

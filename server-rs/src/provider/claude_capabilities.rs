@@ -261,7 +261,7 @@ pub(super) fn discovered_with_catalog(
     (json!(models),json!(commands),json!(update))
 }
 
-pub(crate) const MANIFEST_T3_CODE_VERSION: &str = "0.1.11";
+pub(crate) const MANIFEST_T3_CODE_VERSION: &str = "0.1.13";
 
 fn parse_semver_parts(raw: &str) -> Option<(u64, u64, u64, usize)> {
     let trimmed = raw.trim().strip_prefix('v').unwrap_or(raw.trim());

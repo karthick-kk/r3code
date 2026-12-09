@@ -3,11 +3,16 @@ from __future__ import annotations
 
 import json
 import hashlib
+import os
 import subprocess
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-T3_ROOT = ROOT.parent / 'T3code'
+# Resolve the T3code reference checkout the same way build_theme does: from
+# the repo root's sibling by default, but allow an override (T3_CHECKOUT) so
+# builds run from a worktree — where ROOT.parent is the worktree's parent,
+# not the main repo's — can still point at the shared checkout.
+T3_ROOT = Path(os.environ.get('T3_CHECKOUT') or (ROOT.parent / 'T3code'))
 
 
 def git(root: Path, *args: str) -> str:

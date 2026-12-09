@@ -20,6 +20,10 @@ struct Limits {
     browser_cookie_import: Option<bool>,
     #[serde(rename = "previewTunnel")]
     preview_tunnel: Option<bool>,
+    // Project worktree layout commands are not run by this server version;
+    // the key is accepted so a v0.1.13 policy file is not rejected.
+    #[serde(rename = "worktreeLayoutCommands")]
+    worktree_layout_commands: Option<bool>,
     connect: Option<bool>,
 }
 #[derive(Debug, Deserialize)]
@@ -194,6 +198,7 @@ fn validate_runtime_document(policy: &serde_json::Value) -> Result<(), String> {
                 | "telemetry"
                 | "browserCookieImport"
                 | "previewTunnel"
+                | "worktreeLayoutCommands"
                     if value.is_boolean() => {}
                 "clients"
                     if value.as_array().is_some_and(|items| {
@@ -584,6 +589,7 @@ pub(crate) fn client_summary() -> Result<Option<serde_json::Value>, String> {
             "telemetry",
             "browserCookieImport",
             "previewTunnel",
+            "worktreeLayoutCommands",
         ] {
             if let Some(value) = limits.get(key) {
                 visible.insert(key.into(), value.clone());
@@ -1670,7 +1676,12 @@ fn validate_installed_document(data: &[u8]) -> Result<Option<String>, String> {
         }
     }
     Ok(policy.limits.and_then(|l| {
-        let _ = (l.telemetry, l.browser_cookie_import, l.preview_tunnel);
+        let _ = (
+            l.telemetry,
+            l.browser_cookie_import,
+            l.preview_tunnel,
+            l.worktree_layout_commands,
+        );
         (l.webhook_tasks == Some(false)).then(|| {
             format!(
                 "{}'s policy does not allow webhook tasks.",
@@ -1683,6 +1694,11 @@ fn validate_installed_document(data: &[u8]) -> Result<Option<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn layout_commands_limit_is_accepted() {
+        let doc = br#"{"schemaVersion":1,"organization":"Acme","limits":{"worktreeLayoutCommands":false}}"#;
+        assert_eq!(validate_installed_document(doc).unwrap(), None);
+    }
     #[cfg(unix)]
     #[test]
     fn cloud_unlink_preserves_other_files_and_refuses_symlink_directory() {

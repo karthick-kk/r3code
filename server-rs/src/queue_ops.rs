@@ -13,6 +13,8 @@ pub enum QueueOp<'a> {
         text: &'a str,
         attachments: Option<&'a Value>,
         context: Option<&'a Value>,
+        /// Re-pins the queued run (and its message) to this model.
+        model_selection: Option<&'a Value>,
     },
 }
 
@@ -76,7 +78,14 @@ where
                         if changed {thread["updatedAt"]=json!(now);tx.execute("UPDATE orchestration_v2_projection_threads SET updated_at=?2,payload_json=?3 WHERE thread_id=?1",params![thread_id,now,thread.to_string()])?;planned.push(("thread.guest-share-updated",thread));}}
                 }
             },
-            QueueOp::Edit{text,attachments,context}=>{
+            QueueOp::Edit{text,attachments,context,model_selection}=>{
+                if let Some(sel)=model_selection {
+                    // An explicit model pins the run: it no longer follows the thread's selection.
+                    run["modelSelection"]=sel.clone();run["providerInstanceId"]=sel["instanceId"].clone();
+                    tx.execute("UPDATE orchestration_v2_projection_runs SET payload_json=?2 WHERE run_id=?1",params![run_id,run.to_string()])?;
+                    planned.push(("run.updated",run.clone()));
+                    if let Some(m)=message.as_object_mut(){m.remove("followsThreadSelection");}
+                }
                 update_message(&mut message,text,attachments,context,now);let id=message["id"].as_str().ok_or(rusqlite::Error::InvalidQuery)?.to_owned();
                 tx.execute("UPDATE orchestration_v2_projection_messages SET updated_at=?2,payload_json=?3 WHERE message_id=?1",params![id,now,message.to_string()])?;planned.push(("message.updated",message));
                 let raw:Option<String>=tx.query_row("SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE thread_id=?1 AND type='user_message' AND json_extract(payload_json,'$.messageId')=?2 ORDER BY ordinal LIMIT 1",params![thread_id,id],|r|r.get(0)).optional()?;
@@ -255,6 +264,7 @@ mod tests {
                 text: "  ",
                 attachments: None,
                 context: None,
+                model_selection: None,
             },
             now,
         )
@@ -273,6 +283,7 @@ mod tests {
                 text: "new",
                 attachments: None,
                 context: Some(&context),
+                model_selection: None,
             },
             now,
         )
@@ -284,6 +295,26 @@ mod tests {
                 .committed
         );
         bus.commit(|tx|{let raw:String=tx.query_row("SELECT payload_json FROM orchestration_v2_projection_messages WHERE message_id='m'",[],|r|r.get(0))?;let m:Value=serde_json::from_str(&raw).unwrap();assert_eq!(m["text"],"new");assert_eq!(m["attachments"][0]["id"],"a");assert!(m["context"].get("guest").is_none());Ok(((),vec![]))}).unwrap();
+    }
+    #[test]
+    fn edit_with_model_selection_repins_run_and_message() {
+        let bus = fixture();
+        bus.commit(|tx| {
+            tx.execute("UPDATE orchestration_v2_projection_messages SET payload_json=json_set(payload_json,'$.followsThreadSelection',json('true')) WHERE message_id='m'",[])?;
+            Ok(((),vec![]))
+        }).unwrap();
+        let selection = json!({"instanceId":"claude","model":"opus"});
+        let result = dispatch(&bus, "pin", "t", "r", QueueOp::Edit { text: "new", attachments: None, context: None, model_selection: Some(&selection) }, "2026-01-01T00:00:00Z").unwrap();
+        assert!(result.committed);
+        bus.commit(|tx| {
+            let run: String = tx.query_row("SELECT payload_json FROM orchestration_v2_projection_runs WHERE run_id='r'",[],|r|r.get(0))?;
+            let run: Value = serde_json::from_str(&run).unwrap();
+            assert_eq!(run["modelSelection"], selection);
+            assert_eq!(run["providerInstanceId"], "claude");
+            let m: String = tx.query_row("SELECT payload_json FROM orchestration_v2_projection_messages WHERE message_id='m'",[],|r|r.get(0))?;
+            assert!(serde_json::from_str::<Value>(&m).unwrap().get("followsThreadSelection").is_none());
+            Ok(((),vec![]))
+        }).unwrap();
     }
     #[test]
     fn cancel_rejects_subsequent_edit_and_clears_queue_position() {
@@ -303,6 +334,7 @@ mod tests {
                 text: "new",
                 attachments: None,
                 context: None,
+                model_selection: None,
             },
             now,
         )

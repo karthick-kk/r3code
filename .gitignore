@@ -12,6 +12,7 @@
 /servo-eval
 /.cua
 /server-rs/target
+*.AppImage
 
 # local tool state (browse relay token etc.)
 .local/
@@ -66,3 +67,8 @@
 /PORT.md
 /docs/T3_*_ASSESSMENT.md
 /docs/T3_RELEASE_WORKFLOW.md
+
+# Local release builds (scripts/release-linux-act.sh) and internal plan workspace
+/builds/
+/docs/superpowers/
+/T3code/

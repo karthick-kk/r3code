@@ -131,6 +131,7 @@ pub mod migration_074_078;
 pub mod migration_079_083;
 pub mod migration_084_089;
 pub mod migration_090_102;
+pub mod migration_103_119;
 pub mod migration_steps;
 pub mod migrations;
 pub mod orchestration_search;
@@ -183,6 +184,8 @@ pub mod trace_writer;
 pub mod transport;
 pub mod vcs_parse;
 pub mod workspace_rpc;
+pub mod workspace_folders;
+pub mod server_small_methods;
 
 pub mod vcs_status;
 pub mod vcs_worktree;

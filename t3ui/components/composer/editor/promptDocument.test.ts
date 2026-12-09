@@ -90,6 +90,10 @@ test("registry shortcuts pass through the editor under ProseMirror key names", (
   expect(isEditingChord("Mod-ArrowLeft")).toBe(true);
   expect(isEditingChord("Mod-Shift-k")).toBe(false);
   expect(forwardedShortcuts().has("Mod-z")).toBe(false);
+  // The zoom chords pass under the names the editor sees them as, with the registry's keystroke each answers to
+  // (the app zoom's fallback is registered under the same three).
+  const forwarded = forwardedShortcuts();
+  expect([forwarded.get("Mod-="), forwarded.get("Mod--"), forwarded.get("Mod-0")]).toEqual(["mod+plus", "mod+minus", "mod+0"]);
 });
 
 test("models, pull requests, threads and terminal output chip inline with their labels", () => {

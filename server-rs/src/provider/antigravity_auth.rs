@@ -270,7 +270,7 @@ fn run_flow(
     ]);
     cmd.env("GEMINI_HOME", &profile);
     cmd.env("AGY_ACP_FORCE_FILE_STORAGE", "1");
-    cmd.env("AGY_CLI_DISABLE_AUTO_UPDATE", "1");
+    cmd.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
     cmd.env("PYTHONUNBUFFERED", "1");
     cmd.env("ELECTRON_RUN_AS_NODE", "1");
     // agy >= 1.5.14 refuses `authenticate` outright when SSH_CONNECTION is
@@ -359,7 +359,7 @@ fn run_flow(
         )
         .and_then(|_| stdin.flush())
     };
-    let init = json!({"protocolVersion":2,"clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false,"session":{"notices":{},"compaction":{}}},"clientInfo":{"name":"t3-code","version":"0.0.0"}});
+    let init = json!({"protocolVersion":2,"clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false,"session":{"notices":{},"compaction":{}}},"clientInfo":super::acp_executor::antigravity_client_info()});
     if send_request(&mut stdin, 1, "initialize", init).is_err() {
         publish(failed_state(&instance, "Could not talk to Antigravity."));
         kill(&child_handle);

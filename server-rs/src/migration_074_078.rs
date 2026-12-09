@@ -84,6 +84,8 @@ mod tests {
         let event_payload = r#"{"settledOverride":true,"settledAt":"x"}"#;
         db.execute("INSERT INTO orchestration_events(event_id,aggregate_kind,stream_id,stream_version,event_type,occurred_at,actor_kind,payload_json,metadata_json,application_event_version) VALUES ('v2','thread','yes',0,'thread.created','x','user',?1,'{}',2)",[event_payload]).unwrap();
         db.execute("INSERT INTO orchestration_v2_projection_subagents(subagent_id,thread_id,parent_node_id,provider,origin,status,updated_at,payload_json) VALUES ('s','yes','n','codex','provider','completed','x',?1)",[r#"{"completionDelivery":{"state":"delivered"}}"#]).unwrap();
+        // A malformed payload must not fail 075 (upstream guards json_type with json_valid).
+        db.execute("INSERT INTO orchestration_v2_projection_subagents(subagent_id,thread_id,parent_node_id,provider,origin,status,updated_at,payload_json) VALUES ('bad','yes','n','codex','provider','completed','x','not json')",[]).unwrap();
         let tx = db.transaction().unwrap();
         for id in 75..=78 {
             apply_migration_074_078(&tx, id).unwrap();
@@ -108,6 +110,7 @@ mod tests {
             event_payload
         );
         assert_eq!(db.query_row("SELECT completion_delivery_state FROM orchestration_v2_projection_subagents WHERE subagent_id='s'",[],|r|r.get::<_,String>(0)).unwrap(),"delivered");
+        assert_eq!(db.query_row("SELECT completion_delivery_state FROM orchestration_v2_projection_subagents WHERE subagent_id='bad'",[],|r|r.get::<_,Option<String>>(0)).unwrap(),None);
         assert_eq!(db.query_row("SELECT count(*) FROM pragma_table_info('projection_projects') WHERE name IN ('pinned_at','archived_at')",[],|r|r.get::<_,i64>(0)).unwrap(),2);
         assert_eq!(
             db.query_row(

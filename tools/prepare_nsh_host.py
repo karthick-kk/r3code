@@ -14,8 +14,9 @@ import urllib.request
 ROOT = Path(__file__).resolve().parent.parent
 ORIGIN = "https://github.com/longbridge/nsh.git"
 NSH_COMMIT = "e626a8dd8f8d8b277b9507cfd5ac74d0e67020f3"
-# Patched host tree includes the upstream memo, dialog, and QuickJS interrupt fixes.
-PATCHED_TREE = "6b6294a8ad07ec923cd8263f5696e51847752428"
+# Patched host tree includes the upstream memo, dialog, and QuickJS interrupt fixes,
+# and pinning WebKitGTK's font DPI to 96 so web views match the GPUI UI's text size.
+PATCHED_TREE = "65f06f4fb9dfef0535c94810f465bab20533c2d8"
 OVERLAY = ROOT / "third_party/nsh-host-patches/production-nsh-v0.4.0.patch"
 GPUI_VERSION = "0.1.9"
 GPUI_ARCHIVES = {

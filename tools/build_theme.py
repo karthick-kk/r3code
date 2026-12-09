@@ -31,7 +31,11 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-CHECKOUT = Path(__file__).resolve().parent.parent.parent / "t3code"
+# T3code reference checkout: default is the main repo's sibling "T3code"
+# (capital T — "t3code" does not exist on case-sensitive filesystems). The
+# T3_CHECKOUT override lets a worktree build point at the shared checkout,
+# since __file__'s grandparent is the worktree, not the main repo.
+CHECKOUT = Path(os.environ.get("T3_CHECKOUT") or Path(__file__).resolve().parent.parent.parent / "T3code")
 PALETTES_TS = Path(os.environ.get("T3_THEME_PALETTES") or CHECKOUT / "packages" / "shared" / "src" / "themePalettes.ts")
 INDEX_CSS = Path(os.environ.get("T3_INDEX_CSS") or CHECKOUT / "apps" / "web" / "src" / "index.css")
 

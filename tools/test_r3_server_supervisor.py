@@ -9,7 +9,7 @@ import tempfile
 import time
 import unittest
 
-from tools.r3_server_supervisor import private_directory, private_file
+from tools.r3_server_supervisor import private_directory, private_file, augment_login_path
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -422,6 +422,33 @@ class SwiftCrashRecoveryTest(unittest.TestCase):
         self.assertNotIn(str(marker_bin), path_file.read_text(), "T3GPUI_NO_LOGIN_SHELL_PATH=1 should have skipped the shell snapshot")
         supervisor.terminate()
         supervisor.wait(timeout=10)
+
+
+class AugmentLoginPathTest(unittest.TestCase):
+    def test_augment_login_path_merges_login_shell_first(self):
+        fake = lambda args, **kw: subprocess.CompletedProcess(
+            args, 0,
+            stdout=(
+                "__T3CODE_ENV_PATH_START__\n"
+                "/opt/user/bin:/usr/bin\n"
+                "__T3CODE_ENV_PATH_END__\n"
+            ),
+            stderr="")
+        # a fake login shell that reports /opt/user/bin first
+        env = {"HOME": "/tmp", "SHELL": "/bin/zsh", "PATH": "/usr/bin:/bin"}
+        out = augment_login_path(env, run=fake)
+        self.assertTrue(out["PATH"].startswith("/opt/user/bin:"))
+        self.assertIn("/usr/bin", out["PATH"])  # inherited entries kept, de-duplicated
+
+    def test_augment_login_path_disabled_by_env(self):
+        env = {"HOME": "/tmp", "SHELL": "/bin/zsh", "PATH": "/usr/bin",
+               "T3GPUI_NO_LOGIN_SHELL_PATH": "1"}
+        self.assertEqual(augment_login_path(env)["PATH"], "/usr/bin")
+
+    def test_augment_login_path_skipped_when_login_shell_env_disabled(self):
+        env = {"HOME": "/tmp", "SHELL": "/bin/zsh", "PATH": "/usr/bin",
+               "T3GPUI_NO_LOGIN_SHELL_ENV": "1"}
+        self.assertEqual(augment_login_path(env)["PATH"], "/usr/bin")
 
 
 if __name__ == "__main__":

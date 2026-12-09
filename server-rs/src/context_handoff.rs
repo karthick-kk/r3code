@@ -63,17 +63,16 @@ pub(crate) fn prepare_side_chat_context(
     Ok(handoff)
 }
 
-/// Whether a Codex or Claude message is a native command that defers inline
-/// context. Attachments turn these strings into ordinary prompts.
+/// Whether a user message opens with a slash command. Providers only run a
+/// native command that opens the prompt, so its turn defers inline context to
+/// the next turn. A first word containing a second slash is a path, not a
+/// command. Matches `^\s*\/[^\s/]+(?:\s|$)` with JavaScript whitespace.
 pub(crate) fn defers_handoff_context(message: &Value) -> bool {
-    if message["attachments"].as_array().is_some_and(|items| !items.is_empty()) { return false; }
-    let text = message["text"].as_str().unwrap_or("").trim();
-    if text.eq_ignore_ascii_case("/compact") { return true; }
-    match text.strip_prefix("/goal") {
-        Some("") => true,
-        Some(rest) => rest.chars().next().is_some_and(char::is_whitespace),
-        None => false,
-    }
+    if message["role"].as_str().is_some_and(|role| role != "user") { return false; }
+    let is_space = |c: char| c.is_whitespace() || c == '\u{feff}';
+    let Some(rest) = message["text"].as_str().unwrap_or("").trim_start_matches(is_space).strip_prefix('/') else { return false };
+    let word_end = rest.find(|c: char| is_space(c) || c == '/').unwrap_or(rest.len());
+    word_end > 0 && !rest[word_end..].starts_with('/')
 }
 
 /// Separate the first undelivered side-chat digest from budgeted history.
@@ -383,14 +382,14 @@ pub fn prepare_provider_handoff(
 mod tests {
     use super::*;
     #[test]
-    fn handoff_deferral_matches_native_commands_and_attachments() {
-        for text in ["/compact", " /COMPACT ", "/goal", "/goal pause", "/goal\nobjective"] {
-            assert!(defers_handoff_context(&json!({"text":text,"attachments":[]})), "{text}");
-            assert!(!defers_handoff_context(&json!({"text":text,"attachments":[{"type":"image"}]})), "{text}");
+    fn handoff_deferral_matches_any_leading_slash_command() {
+        for text in ["/compact", " /COMPACT ", "/goal", "/goal pause", "/goal\nobjective", "/GOAL", "/review all", "\u{feff}/context"] {
+            assert!(defers_handoff_context(&json!({"role":"user","text":text,"attachments":[]})), "{text}");
         }
-        for text in ["/GOAL", "/goalkeeper", "/compact later", "hello"] {
-            assert!(!defers_handoff_context(&json!({"text":text})), "{text}");
+        for text in ["/src/a.ts", "/", "// note", "hello", "run /compact", ""] {
+            assert!(!defers_handoff_context(&json!({"role":"user","text":text})), "{text}");
         }
+        assert!(!defers_handoff_context(&json!({"role":"assistant","text":"/compact"})));
     }
 
     #[test]

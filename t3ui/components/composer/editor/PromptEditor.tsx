@@ -11,7 +11,7 @@ import { Clipboard, cleanup, colorScheme, computed, effect, signal, untracked, V
 import { RichEditor, RichEditorPlugin, command as richCommand, createRichEditor, defineSchema, history, inputRules, insertText as richInsertText, keymap as richKeymap, markRule, setNodeAttribute, setTextSelection, toggleMark } from "nsh/base";
 import type { RichEditorPastedFiles, RichEditorRef, RichNodeJSON } from "nsh/base";
 import type { ViewRef } from "nsh";
-import { activeRules, dispatchKeystroke } from "../../../commands/registry";
+import { activeRules, handleKeystroke } from "../../../commands/registry";
 import { toggleSettings } from "../../../commands/standardCommands";
 import { parseColor, tokenAlpha } from "../tokenColor";
 import { setAppEditorRelease } from "../../terminal/webKeyboard";
@@ -385,8 +385,9 @@ export function PromptEditor(props: PromptEditorProps) {
   // nothing and Up read an empty prompt. The handler first applies a revision the listener has not handled yet.
   const plugin = (keys: string[], handler: (key: string) => void) => new RichEditorPlugin(`keys:${keys.join(",")}`).captureKeys(keys, (key) => { flushRevision(); handler(key); });
   // A focused rich editor takes every keystroke, so the app's shortcuts (the command registry) are passed on from
-  // here. Capture lists are fixed when a session is made, so a change of the resolved bindings makes a new session
-  // (and view) holding the same document and caret.
+  // here: a chord answers as the keymap answers it, so one no command takes (the app zoom's Mod-=, which the preview's
+  // rule holds only while a preview has the focus) still reaches its fallback. Capture lists are fixed when a session
+  // is made, so a change of the resolved bindings makes a new session (and view) holding the same document and caret.
   const shortcutKey = computed(() => [...forwardedShortcuts().entries()].map((entry) => entry.join("=")).sort().join("|"));
   const make = (doc: RichNodeJSON, caret: number | null): MadeSession => {
     const richNow = untracked(rich);
@@ -433,7 +434,7 @@ export function PromptEditor(props: PromptEditorProps) {
     const modEnter = plugin(["Mod-Enter"], () => props.keys.onKey("Mod-Enter"));
     modEnter.capturing = true;
     const shortcuts = forwardedShortcuts();
-    const registry = plugin([...shortcuts.keys()], (key) => { const keystroke = shortcuts.get(key); if (keystroke === "mod+,") toggleSettings(); else if (keystroke) dispatchKeystroke(keystroke); });
+    const registry = plugin([...shortcuts.keys()], (key) => { const keystroke = shortcuts.get(key); if (keystroke === "mod+,") toggleSettings(); else if (keystroke) handleKeystroke(keystroke); });
     registry.capturing = true;
     // Copy and cut put the selection's prompt text on the clipboard (tokens as their source), so a paste chips them again.
     let sessionRef: ReturnType<typeof createRichEditor> | null = null;

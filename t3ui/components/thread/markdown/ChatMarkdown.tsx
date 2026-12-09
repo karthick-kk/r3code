@@ -630,15 +630,26 @@ function MarkdownNode(props: { node: () => RenderNode; env: MarkdownEnv }) {
   );
 }
 
-/** A column of blocks, each `margin-top` the collapsed gap the web would put above it. */
+/**
+ * A column of blocks, each `margin-top` the collapsed gap the web would put above it.
+ *
+ * Only the last block fades in while a reply streams. The reference gets this from CSS: its
+ * `.chat-markdown[data-streaming] > *` rule fades a block on insert (`@starting-style`), and its
+ * `streamingBlocks` only ever change at the end, so a finished block is never re-inserted. Here the
+ * whole text is re-parsed every token, so a token can split a paragraph or open a fence and shift
+ * every later block's index; keyed by index, a shifted block is a new child and replays the fade.
+ * The text arriving is always the last block, so fading only that one keeps settled text still
+ * however the blocks are re-keyed.
+ */
 function MarkdownFlow(props: { nodes: () => RenderNode[]; root?: boolean; env: MarkdownEnv; streaming?: () => boolean }) {
   const gaps = () => (props.root ? rootGaps(props.nodes().map((node) => node.flow)) : flowOf(props.nodes().map((node) => node.flow)).gaps);
   const entries = () => props.nodes().map((node, index) => ({ node, index }));
+  const last = () => props.nodes().length - 1;
   return (
     <View class="min-w-0">
       <Each of={entries()} key="index">
         {(entry) => (
-          <View class="min-w-0" style={[{ marginTop: gaps()[entry().index] ?? 0 }, untracked(() => props.streaming?.()) ? enterStyle(streamingBlockFadeIn) : null]}>
+          <View class="min-w-0" style={[{ marginTop: gaps()[entry().index] ?? 0 }, untracked(() => props.streaming?.()) && entry().index === last() ? enterStyle(streamingBlockFadeIn) : null]}>
             <MarkdownNode node={() => entry().node} env={props.env} />
           </View>
         )}

@@ -33,3 +33,21 @@ This is a working release audit, not a release approval. The current bundle is a
 - A locally signed DMG was built at `/tmp/R3Code-0.1.9-unsigned-notary.dmg`; its app signature, bundled server hash and Applications shortcut were verified. It is not notarized. The existing `infinitty` notarytool profile reached Apple but returned HTTP 403 stating that a required agreement is missing or expired. The account holder must resolve that agreement before notarization can proceed.
 - `/Applications/R3Code.app` was replaced with the newer ad-hoc local build, including the verified server and a macOS 13.5 deployment target. The previous app is retained at `/Applications/.R3Code-previous-20261115T001233906940Z.app`; a private SQLite backup is under `~/.t3codegpui/release-backups/20261115T001055989480Z`. The installed app was not launched.
 - The full PR suite most recently passed 59 of 60 tests; its failed title-cancel test passed in isolation. The full suite has not been rerun after the isolated retry.
+
+## Linux self-contained build
+
+The Linux build path is a sibling to the macOS `.app` build, producing a portable `R3Code-x86_64.AppImage` via `python3 tools/rebuild_r3_appimage.py`. The launcher self-resolves its bundle through `readlink("/proc/self/exe")`, so the AppImage works when mounted at any runtime path.
+
+**Verified**
+
+- The native host compiles on Linux (mac-only features compile out via `#[cfg(target_os = "macos")]`).
+- The server compiles on Linux.
+- The runtime-dependency probes resolve the required WebKitGTK 4.1, GTK 3, Vulkan and FUSE sonames/packages. Systems that cannot install FUSE can still run the AppImage via `--appimage-extract-and-run`.
+- The launcher, supervisor, staging and AppImage packaging tests pass.
+- The boot smoke test is a gated opt-in (`T3GPUI_RUN_LINUX_BOOT=1`), not run by default.
+
+**Not yet verified**
+
+- A real-provider end-to-end session on Linux.
+- Side-by-side visual parity with the macOS build.
+- A notarised or distributed AppImage — the staged AppImage is ad-hoc and is not a signed distribution.

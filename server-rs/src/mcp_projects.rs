@@ -17,7 +17,7 @@ fn project(row: &Row<'_>) -> rusqlite::Result<Value> {
     let scripts: String = row.get(6)?;
     let icon: Option<String> = row.get(8)?;
     Ok(
-        json!({"id":row.get::<_,String>(0)?,"title":row.get::<_,String>(1)?,"workspaceRoot":row.get::<_,String>(2)?,"repositoryIdentity":null,"defaultModelSelection":selection.and_then(|s|serde_json::from_str::<Value>(&s).ok()),"defaultThreadEnvMode":row.get::<_,Option<String>>(4)?,"autoPull":row.get::<_,bool>(5)?,"scripts":serde_json::from_str::<Value>(&scripts).unwrap_or(json!([])),"faviconPath":row.get::<_,Option<String>>(7)?,"projectIcon":icon.and_then(|s|serde_json::from_str::<Value>(&s).ok()),"pinnedAt":row.get::<_,Option<String>>(9)?,"archivedAt":row.get::<_,Option<String>>(10)?,"createdAt":row.get::<_,String>(11)?,"updatedAt":row.get::<_,String>(12)?,"deletedAt":null}),
+        json!({"id":row.get::<_,String>(0)?,"title":row.get::<_,String>(1)?,"workspaceRoot":row.get::<_,String>(2)?,"repositoryIdentity":null,"defaultModelSelection":selection.and_then(|s|serde_json::from_str::<Value>(&s).ok()),"defaultThreadEnvMode":row.get::<_,Option<String>>(4)?,"autoPull":row.get::<_,bool>(5)?,"scripts":serde_json::from_str::<Value>(&scripts).unwrap_or(json!([])),"faviconPath":row.get::<_,Option<String>>(7)?,"projectIcon":icon.and_then(|s|serde_json::from_str::<Value>(&s).ok()),"pinnedAt":row.get::<_,Option<String>>(9)?,"archivedAt":row.get::<_,Option<String>>(10)?,"createdAt":row.get::<_,String>(11)?,"updatedAt":row.get::<_,String>(12)?,"trackedFolders":crate::workspace_folders::folders_json(&crate::workspace_folders::parse_stored(&row.get::<_,String>(13)?)),"deletedAt":null}),
     )
 }
 /// Resolve optional metadata after releasing the database lock. Call on a blocking worker.
@@ -36,14 +36,14 @@ pub fn enrich_result(value: &mut Value) {
         enrich(value);
     }
 }
-const COLUMNS: &str = "project_id,title,workspace_root,default_model_selection_json,default_thread_env_mode,auto_pull,scripts_json,favicon_path,project_icon_json,pinned_at,archived_at,created_at,updated_at";
+const COLUMNS: &str = "project_id,title,workspace_root,default_model_selection_json,default_thread_env_mode,auto_pull,scripts_json,favicon_path,project_icon_json,pinned_at,archived_at,created_at,updated_at,tracked_folders_json";
 /// Read a committed project, including a tombstoned row for deletion responses.
 pub fn read_including_deleted(db: &Connection, id: &str) -> Result<Value, String> {
     let sql = format!("SELECT {COLUMNS},deleted_at FROM projection_projects WHERE project_id=?1");
     let value = db
         .query_row(&sql, [id], |row| {
             let mut value = project(row)?;
-            value["deletedAt"] = json!(row.get::<_, Option<String>>(13)?);
+            value["deletedAt"] = json!(row.get::<_, Option<String>>(14)?);
             Ok(value)
         })
         .optional()

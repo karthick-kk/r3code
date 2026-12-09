@@ -34,6 +34,7 @@ pub const LEGACY_SCOPES: &[&str] = &[
 
 pub const RPC_REQUIRED_SCOPES: &[(&str, &str)] = &[
     ("peerLinks.list", "access:read"),
+    ("peerLinks.names", "orchestration:read"),
     ("subscribeAuthAccess", "access:read"),
     ("guestShare.create", "access:write"),
     ("peerLinks.answerRequest", "access:write"),
@@ -53,6 +54,11 @@ pub const RPC_REQUIRED_SCOPES: &[(&str, &str)] = &[
     ("server.updateServer", "environment:maintain"),
     ("server.updateServerWithProgress", "environment:maintain"),
     ("filesystem.browse", "filesystem:read"),
+    ("workspace.listFolders", "filesystem:read"),
+    // The command text comes out of a file in the project folder.
+    ("workspace.layoutCommands", "filesystem:read"),
+    ("workspace.scanFolders", "filesystem:read"),
+    ("workspace.taskFolder", "filesystem:read"),
     ("filesystem.getMetadata", "filesystem:read"),
     ("projects.listEntries", "filesystem:read"),
     ("projects.listIgnoredFiles", "filesystem:read"),
@@ -172,6 +178,8 @@ pub const RPC_REQUIRED_SCOPES: &[(&str, &str)] = &[
     ("server.getConfig", "orchestration:read"),
     ("server.getDatabaseStorage", "orchestration:read"),
     ("server.getHostResources", "orchestration:read"),
+    ("server.getProviderRuntimeModeLimits", "orchestration:read"),
+    ("server.getSettings", "orchestration:read"),
     ("server.getNpmRelease", "orchestration:read"),
     ("server.getStorageCleanupReport", "orchestration:read"),
     ("server.listAcpRegistryProviders", "orchestration:read"),
@@ -270,6 +278,10 @@ pub const RPC_REQUIRED_SCOPES: &[(&str, &str)] = &[
     ("sourceControl.star", "source-control:write"),
     ("vcs.createRef", "source-control:write"),
     ("vcs.createWorktree", "source-control:write"),
+    ("workspace.addTaskFolderRepository", "source-control:write"),
+    // The server runs an approved layout command: approving one is running code there, as a
+    // terminal does.
+    ("workspace.approveLayoutCommands", "terminal:operate"),
     ("vcs.init", "source-control:write"),
     ("vcs.pull", "source-control:write"),
     ("vcs.removeWorktree", "source-control:write"),
@@ -360,6 +372,21 @@ fn contains_secret_reference(value: &Value) -> bool {
 
 /// Call only after decoding the method payload against its full schema. This function
 /// checks the fields needed by authorization, but does not replace schema validation.
+fn carries_project_scripts(patch: &serde_json::Map<String, Value>) -> bool {
+    patch.get("defaultProjectScripts").is_some_and(|v| !v.is_null())
+        || patch
+            .get("projectScriptOverrides")
+            .and_then(Value::as_object)
+            .is_some_and(|m| m.values().any(|v| !v.is_null()))
+        || patch
+            .get("projectSettingsOverrides")
+            .and_then(Value::as_object)
+            .is_some_and(|m| {
+                m.values()
+                    .any(|o| o.get("defaultProjectScripts").is_some_and(|v| !v.is_null()))
+            })
+}
+
 pub fn required_scopes_for_rpc(
     method: &str,
     payload: &Value,
@@ -415,7 +442,24 @@ pub fn required_scopes_for_rpc(
             if changes_access {
                 required.push("access:write");
             }
+            // Saved project scripts are commands the host runs without anyone asking.
+            if carries_project_scripts(patch) {
+                required.push("orchestration:operate");
+            }
             Ok(required)
+        }
+        "secrets.answerRequest" => {
+            let answer_type = object()?
+                .get("answer")
+                .and_then(|a| a.get("type"))
+                .and_then(Value::as_str)
+                .ok_or(AuthorizationRuleError::InvalidPayload)?;
+            // A reference answer has the server read a secret the caller names.
+            Ok(if answer_type == "reference" {
+                vec![base, "providers:manage"]
+            } else {
+                vec![base]
+            })
         }
         "projects.mutate" => {
             let data = object()?;
@@ -544,7 +588,7 @@ mod tests {
     #[test]
     fn catalog_is_unique_and_complete() {
         let methods: HashSet<_> = RPC_REQUIRED_SCOPES.iter().map(|(m, _)| m).collect();
-        assert_eq!(methods.len(), 235);
+        assert_eq!(methods.len(), 244);
         assert!(RPC_REQUIRED_SCOPES
             .iter()
             .all(|(_, scope)| GRANT_SCOPES.contains(scope)));
@@ -567,6 +611,62 @@ mod tests {
             recognized_grants(["review:write", "invalid", "access:read"]),
             vec!["access:read"]
         );
+    }
+    #[test]
+    fn project_scripts_and_secret_references_need_extra_scopes() {
+        assert_eq!(
+            required_scopes_for_rpc(
+                "server.updateSettings",
+                &json!({"patch":{"defaultProjectScripts":[]}})
+            )
+            .unwrap(),
+            vec!["settings:write", "orchestration:operate"]
+        );
+        assert_eq!(
+            required_scopes_for_rpc(
+                "server.updateSettings",
+                &json!({"patch":{"projectScriptOverrides":{"p":null}}})
+            )
+            .unwrap(),
+            vec!["settings:write"]
+        );
+        assert_eq!(
+            required_scopes_for_rpc(
+                "server.updateSettings",
+                &json!({"patch":{"projectSettingsOverrides":{"p":{"defaultProjectScripts":[]}}}})
+            )
+            .unwrap(),
+            vec!["settings:write", "orchestration:operate"]
+        );
+        assert_eq!(
+            required_scopes_for_rpc(
+                "secrets.answerRequest",
+                &json!({"requestId":"r","answer":{"type":"reference"}})
+            )
+            .unwrap(),
+            vec!["orchestration:operate", "providers:manage"]
+        );
+        assert_eq!(
+            required_scopes_for_rpc(
+                "secrets.answerRequest",
+                &json!({"requestId":"r","answer":{"type":"values"}})
+            )
+            .unwrap(),
+            vec!["orchestration:operate"]
+        );
+    }
+    #[test]
+    fn workspace_folder_methods_use_upstream_scopes() {
+        for (tag, scope) in [
+            ("workspace.listFolders", "filesystem:read"),
+            ("workspace.scanFolders", "filesystem:read"),
+            ("workspace.taskFolder", "filesystem:read"),
+            ("workspace.layoutCommands", "filesystem:read"),
+            ("workspace.addTaskFolderRepository", "source-control:write"),
+            ("workspace.approveLayoutCommands", "terminal:operate"),
+        ] {
+            assert_eq!(required_scopes_for_rpc(tag, &json!({})).unwrap(), vec![scope], "{tag}");
+        }
     }
     #[test]
     fn dynamic_rules_include_combined_requirements() {

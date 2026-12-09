@@ -3255,10 +3255,9 @@ mod tests {
         .await
         .unwrap();
         let response = ws.next().await.unwrap().unwrap().into_text().unwrap();
-        assert_eq!(
-            serde_json::from_str::<Value>(&response).unwrap(),
-            json!({"_tag":"Exit","requestId":7,"exit":{"_tag":"Success","value":{}}})
-        );
+        let response = serde_json::from_str::<Value>(&response).unwrap();
+        assert!(response["exit"]["value"]["serverTime"].is_string());
+        assert_eq!(response["exit"]["_tag"], "Success");
         ws.close(None).await.unwrap();
         let _ = stop.send(());
         server.await.unwrap().unwrap();
