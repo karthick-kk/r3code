@@ -48,8 +48,7 @@ export function currentServerSettings(): Record<string, unknown> | null {
   return id ? record(environmentConfigs()[id]?.settings) : serverSettings();
 }
 /** Takes a server.updateSettings answer for the selected environment. */
-export function acceptServerSettings(next: unknown) {
-  const id = target();
+export function acceptServerSettings(next: unknown, id = target()) {
   const value = record(next);
   if (!id) { replaceServerSettings(next); return; }
   if (value) environmentConfigs.update((all) => ({ ...all, [id]: { ...(all[id] ?? {}), settings: value } }));
@@ -60,6 +59,8 @@ export function configureSettingsSync(next: Partial<SyncDeps>) {
   deps = { ...deps, ...next };
 }
 
+// A machine can change while its patch is in flight. Keep both the optimistic value and the reply with the writer.
+const pendingKey = (id: string | null, field: string) => JSON.stringify([id, field]);
 const pendingValues = signal<Record<string, unknown>>({});
 const writeError = signal("");
 const versions = new Map<string, number>();
@@ -82,7 +83,8 @@ export function readSetting(field: string, scope: SettingScope): unknown {
   scope = resolvedScope(field, scope);
   if (scope === "server") {
     const pending = pendingValues();
-    if (field in pending) return pending[field];
+    const key = pendingKey(target(), field);
+    if (key in pending) return pending[key];
     const reported = connectedNow() ? currentServerSettings() : null;
     if (reported && field in reported && reported[field] !== undefined) return reported[field];
     // Not reported yet: the default, never a value from the local blob.
@@ -108,20 +110,22 @@ export async function writeSetting(field: string, scope: SettingScope, value: st
     return;
   }
   writeError.set("");
-  const version = (versions.get(field) ?? 0) + 1;
-  versions.set(field, version);
-  pendingValues.update((all) => ({ ...all, [field]: value }));
+  const id = target();
+  const key = pendingKey(id, field);
+  const version = (versions.get(key) ?? 0) + 1;
+  versions.set(key, version);
+  pendingValues.update((all) => ({ ...all, [key]: value }));
   try {
     const source = currentServerSettings();
-    acceptServerSettings(await requestNow("server.updateSettings", { patch: { [field]: value } }));
+    acceptServerSettings(await requestNow("server.updateSettings", { patch: { [field]: value } }), id);
     // useSettings.ts: a shared setting also goes to every other connected environment.
     void syncSharedSettings({ [field]: value }, source);
   } catch (cause) {
     writeError.set(message(cause));
   } finally {
-    if (versions.get(field) === version) {
+    if (versions.get(key) === version) {
       pendingValues.update((all) => {
-        const { [field]: _dropped, ...rest } = all;
+        const { [key]: _dropped, ...rest } = all;
         return rest;
       });
     }

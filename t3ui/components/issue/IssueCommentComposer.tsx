@@ -1,5 +1,5 @@
 // Floating comment composer for IssueDetailPanel (IssueCommentComposer.tsx).
-import { signal, Text, View } from "nsh";
+import { effect, keymap, signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
 import { Spinner } from "../sidebar/Spinner";
 import { PRIcon } from "../pullRequest/PRIcon";
@@ -16,9 +16,17 @@ export function IssueCommentComposer(props: {
 }) {
   const body = signal("");
   const submitting = signal(false);
+  const focused = signal(false);
+  const composing = signal(false);
 
   const locked = () => props.blocked !== null || submitting();
   const submitDisabled = () => locked() || body().trim().length === 0;
+
+  effect(() => {
+    if (!focused() || composing() || locked()) return;
+    const send = () => void submit();
+    return keymap.bind({ "cmd+enter": send, "ctrl+enter": send }, { when: "always" });
+  });
 
   async function submit() {
     const text = body().trim();
@@ -48,11 +56,9 @@ export function IssueCommentComposer(props: {
           disabled={locked()}
           value={body()}
           onChange={(event) => body.set(event.value)}
-          onKeyPress={(event) => {
-            if (event.key === "Enter" && (event.modifiers.platform || event.modifiers.control) && !event.modifiers.shift) {
-              void submit();
-            }
-          }}
+          onFocus={() => focused.set(true)}
+          onBlur={() => { focused.set(false); composing.set(false); }}
+          onCompositionChange={(event) => composing.set(event.composing)}
           class="min-h-12 w-full bg-transparent text-sm text-foreground"
         />
         <View class="flex-row items-center justify-end gap-2">

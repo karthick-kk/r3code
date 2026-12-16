@@ -204,7 +204,7 @@ fn imported(db: &Connection, id: &str, now: &str) -> rusqlite::Result<Value> {
     let updated = parsed_date(v["updatedAt"].as_str(), &created);
     let mut model = parse_json(&v["model"]);
     if model["instanceId"].as_str().is_none() || model["model"].as_str().is_none() {
-        model = json!({"instanceId":"codex","model":"gpt-6-astra"});
+        model = json!({"instanceId":"codex","model":crate::provider::discovery::DEFAULT_CODEX_MODEL});
     }
     let runtime = v["runtimeMode"]
         .as_str()

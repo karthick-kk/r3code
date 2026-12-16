@@ -74,6 +74,7 @@ def main():
         # Keep the first-party and native dependency notices available offline in the bundle.
         shutil.copy2(ROOT / 'LICENSE', resources / 'LICENSE.txt')
         shutil.copy2(ROOT / 'LICENSING.md', resources / 'LICENSING.md')
+        shutil.copy2(ROOT / 'COMPONENT-LICENSES.md', resources / 'COMPONENT-LICENSES.md')
         shutil.copytree(ROOT / 'LICENSES', resources / 'LICENSES')
         nsh = resources / 'nsh'
         nsh.mkdir()

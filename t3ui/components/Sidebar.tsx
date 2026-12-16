@@ -44,6 +44,7 @@ import { SidebarDraftUndo } from "./SidebarDraftUndo";
 import { bindSearchKeys, createSidebarThreadSearch, SidebarThreadSearch } from "./SidebarThreadSearch";
 import { SidebarIcon as Icon } from "./SidebarIcon";
 import wordmark from "./sidebar-wordmark.svg";
+import { ThreadGroupDialogHost } from "./sidebar/ThreadGroupDialog";
 import { CustomSnoozeDialogHost } from "./sidebar/CustomSnoozeDialog";
 import { SidebarSectionHeader, SidebarShowMore } from "./sidebar/SidebarSectionHeader";
 import { SidebarThreadUndoNotice } from "./sidebar/SidebarThreadUndoNotice";
@@ -463,6 +464,7 @@ export function Sidebar() {
       </FadeScroll>
 
       <CustomSnoozeDialogHost />
+      <ThreadGroupDialogHost />
       <SidebarDragLayer />
 
       {/* SidebarChromeFooter. A utility page shows ArrowLeft plus the word Back. Otherwise the

@@ -1,17 +1,10 @@
 //! Migrations 074–078: search triggers and historical projection repairs.
-use crate::migration_069_073::create_message_search_triggers;
+use crate::migration_069_073::recreate_message_search_triggers;
 use rusqlite::Transaction;
 
 pub fn apply_migration_074_078(tx: &Transaction<'_>, id: i64) -> rusqlite::Result<()> {
     match id {
-        74 => {
-            let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='orchestration_v2_message_search')", [], |row| row.get(0))?;
-            if exists {
-                tx.execute_batch("DROP TRIGGER orchestration_v2_message_search_insert; DROP TRIGGER orchestration_v2_message_search_update; DROP TRIGGER orchestration_v2_message_search_delete;")?;
-                create_message_search_triggers(tx)?;
-            }
-            Ok(())
-        }
+        74 => recreate_message_search_triggers(tx),
         75 => tx.execute_batch(include_str!("../migrations/075.sql")),
         76 => tx.execute_batch(include_str!("../migrations/076.sql")),
         77 => tx.execute_batch(include_str!("../migrations/077.sql")),

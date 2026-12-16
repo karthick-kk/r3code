@@ -1,7 +1,7 @@
 //! Migrations 079–083: recovery indexes and readable citation search text.
-use crate::migration_069_073::create_message_search_triggers;
+use crate::message_search_text::readable_search_text;
+use crate::migration_069_073::recreate_message_search_triggers;
 use rusqlite::{params, Transaction};
-use url::Url;
 
 pub fn apply_migration_079_083(tx: &Transaction<'_>, id: i64) -> rusqlite::Result<()> {
     match id {
@@ -17,19 +17,11 @@ fn add_message_search_text(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     tx.execute_batch(
         "ALTER TABLE orchestration_v2_projection_messages ADD COLUMN search_text TEXT",
     )?;
-    let exists: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='orchestration_v2_message_search')",
-        [],
-        |r| r.get(0),
-    )?;
-    if exists {
-        tx.execute_batch("DROP TRIGGER orchestration_v2_message_search_insert; DROP TRIGGER orchestration_v2_message_search_update; DROP TRIGGER orchestration_v2_message_search_delete;")?;
-        create_message_search_triggers(tx)?;
-    }
+    recreate_message_search_triggers(tx)?;
     let mut after = String::new();
     loop {
         let rows = {
-            let mut stmt=tx.prepare("SELECT message_id, json_extract(payload_json,'$.text') FROM orchestration_v2_projection_messages WHERE message_id > ?1 AND payload_json LIKE '%t3-citation://%' AND json_type(payload_json,'$.text')='text' ORDER BY message_id LIMIT 500")?;
+            let mut stmt=tx.prepare("SELECT message_id, json_extract(payload_json,'$.text') FROM orchestration_v2_projection_messages WHERE message_id > ?1 AND payload_json LIKE '%t3-citation://%' AND CASE WHEN json_valid(payload_json) THEN json_type(payload_json,'$.text') END='text' ORDER BY message_id LIMIT 500")?;
             let rows = stmt
                 .query_map([&after], |r| {
                     Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
@@ -38,8 +30,7 @@ fn add_message_search_text(tx: &Transaction<'_>) -> rusqlite::Result<()> {
             rows
         };
         for (id, text) in &rows {
-            let readable = assistant_citations_to_plain_text(text);
-            if readable != *text {
+            if let Some(readable) = readable_search_text(text) {
                 tx.execute("UPDATE orchestration_v2_projection_messages SET search_text=?1 WHERE message_id=?2",params![readable,id])?;
             }
         }
@@ -51,132 +42,10 @@ fn add_message_search_text(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     Ok(())
 }
 
-// Parse and replace only validated serialized citations; invalid links stay literal.
-fn assistant_citations_to_plain_text(input: &str) -> String {
-    const PREFIX: &str = "[Assistant quote](t3-citation://v1/";
-    let mut output = String::new();
-    let mut cursor = 0;
-    while let Some(offset) = input[cursor..].find(PREFIX) {
-        let start = cursor + offset;
-        output.push_str(&input[cursor..start]);
-        let href_start = start + "[Assistant quote](".len();
-        let Some(end_offset) = input[href_start..].find(')') else {
-            output.push_str(&input[start..start + 1]);
-            cursor = start + 1;
-            continue;
-        };
-        let end = href_start + end_offset;
-        let href = &input[href_start..end];
-        if href.chars().any(|c| c.is_whitespace() || c == '\u{feff}') {
-            output.push_str(&input[start..start + 1]);
-            cursor = start + 1;
-            continue;
-        }
-        let replacement = parse_citation(href);
-        if let Some((text, comment)) = replacement {
-            output.push_str(&text);
-            if let Some(comment) = comment {
-                output.push_str("\nComment: ");
-                output.push_str(&comment);
-            }
-        } else {
-            output.push_str(&input[start..=end]);
-        }
-        cursor = end + 1;
-    }
-    output.push_str(&input[cursor..]);
-    output
-}
-fn utf16_len(s: &str) -> usize {
-    s.encode_utf16().count()
-}
-fn decode_component(s: &str) -> Option<String> {
-    let bytes = s.as_bytes();
-    let mut decoded = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return None;
-            }
-            let digit = |b: u8| (b as char).to_digit(16).map(|n| n as u8);
-            decoded.push(digit(bytes[i + 1])? * 16 + digit(bytes[i + 2])?);
-            i += 3;
-        } else {
-            decoded.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(decoded).ok()
-}
-fn parse_citation(href: &str) -> Option<(String, Option<String>)> {
-    const HREF_PREFIX: &str = "t3-citation://v1/";
-    const MAX_HREF: usize = 9 * (8000 + 8000 + 3 * 4096 + 2 * 32) + 1000;
-    if !href.starts_with(HREF_PREFIX) || utf16_len(href) > MAX_HREF {
-        return None;
-    }
-    let url = Url::parse(href).ok()?;
-    if url.scheme() != "t3-citation"
-        || url.host_str() != Some("v1")
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.port().is_some()
-        || url.fragment().is_some()
-    {
-        return None;
-    }
-    let parts: Vec<_> = url.path().strip_prefix('/')?.split('/').collect();
-    if parts.len() != 3 {
-        return None;
-    }
-    for part in parts {
-        let decoded = decode_component(part)?;
-        if decoded.trim().is_empty() || utf16_len(decoded.trim()) > 4096 {
-            return None;
-        }
-    }
-    let pairs: Vec<_> = url.query_pairs().collect();
-    let count = |key: &str| pairs.iter().filter(|(k, _)| k == key).count();
-    let value = |key: &str| {
-        pairs
-            .iter()
-            .find(|(k, _)| k == key)
-            .map(|(_, v)| v.as_ref())
-    };
-    let comment = value("comment");
-    if pairs.len() != 5 + usize::from(comment.is_some())
-        || ["text", "start", "end", "prefix", "suffix"]
-            .iter()
-            .any(|key| count(key) != 1)
-    {
-        return None;
-    }
-    let text = value("text")?;
-    if text.trim().is_empty()
-        || utf16_len(text) > 8000
-        || comment.is_some_and(|v| utf16_len(v) > 8000)
-        || utf16_len(value("prefix")?) > 32
-        || utf16_len(value("suffix")?) > 32
-    {
-        return None;
-    }
-    let number = |key: &str| -> Option<u64> {
-        let s = value(key)?;
-        if s.is_empty() || s.len() > 16 || !s.bytes().all(|c| c.is_ascii_digit()) {
-            return None;
-        }
-        let n = s.parse::<u64>().ok()?;
-        (n <= 9_007_199_254_740_991).then_some(n)
-    };
-    if number("end")? <= number("start")? {
-        return None;
-    }
-    Some((text.to_owned(), comment.map(str::to_owned)))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::message_search_text::assistant_citations_to_plain_text;
     use crate::migrations::run_ported_migrations_to;
     use rusqlite::Connection;
     use serde_json::json;

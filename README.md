@@ -2,9 +2,11 @@
 
 R3 Code is a native macOS client for agent-assisted development, built to follow the functionality and interaction design of [T3 Code](https://github.com/pingdotgg/t3code). The client uses NSH on GPUI, with TypeScript UI code and Rust components. Work toward T3 parity is ongoing.
 
+[Download the macOS beta](https://github.com/jasonkneen/r3code/releases/latest) · Apple silicon, macOS 13.5 or later. Back up `~/.r3/server` with the app closed before upgrading. See [release readiness](docs/RELEASE_READINESS.md) for beta limitations.
+
 ## Development
 
-The current build workflow expects macOS, Rust, Python 3, Clang and the `nsh` CLI. See [CONTRIBUTING.md](CONTRIBUTING.md) for setup, checks and contribution guidance.
+The current build workflow expects macOS, Rust, Python 3, Clang, the `nsh` CLI and a sibling `t3code` checkout with its server dependencies installed. For a release, use a clean reference at the tag in `t3-release.json`. See [CONTRIBUTING.md](CONTRIBUTING.md) for setup, checks and contribution guidance.
 
 An ad-hoc signed local development bundle can be staged without starting or stopping an app:
 
@@ -12,7 +14,7 @@ An ad-hoc signed local development bundle can be staged without starting or stop
 python3 tools/rebuild_r3_app.py --output "/tmp/R3 Code-build.app"
 ```
 
-The script builds the native host by default and uses the saved appearance settings. `--skip-host-build` reuses the release host and is therefore not a full native rebuild. A staged bundle is not automatically installed or launched. It is not yet a standalone, notarized distribution; see [release readiness](docs/RELEASE_READINESS.md).
+The script builds the native host by default and uses the saved appearance settings. `--skip-host-build` reuses the release host and is therefore not a full native rebuild. A staged bundle is not automatically installed or launched. A development bundle is not a notarized distribution; see [release readiness](docs/RELEASE_READINESS.md).
 
 The rebuild reconstructs the patched host from NSH 0.4.0 and checksum-pinned GPUI sources. It caches the checkout under `build/nsh-host-sources`, keyed by the pinned patched tree. To prepare the host separately, run `python3 tools/prepare_nsh_host.py <checkout>` and pass `--host-source <checkout>` to the rebuild script. Pass `--host-source-sha256 <fingerprint>` to require a previously recorded host source fingerprint. The build records the source and host executable fingerprints separately.
 

@@ -1,17 +1,19 @@
 // A file opened from the Files browser (FilePreviewPanel.tsx): breadcrumbs and a
 // read-only, line-numbered source view read through `projects.readFile`.
-import { effect, Image, keymap, List, Scroll, signal, Storage, Text, untracked, View } from "nsh";
+import { computed, effect, keymap, List, Scroll, signal, Storage, Text, untracked, View } from "nsh";
 import { Input } from "nsh/base";
-import { attachExtraContext, type ExtraContextRecord } from "../composer/contextChips";
-import { fileReviewCommentRecord, formatFileCommentRange, nextFileCommentId, type FileComment } from "./fileComments";
+import { detachExtraContext, removeReviewCommentReference, toComposerContextId } from "../composer/contextChips";
+import { formatFileCommentRange, type FileComment, type FileLineRange } from "./fileComments";
+import { createFileSelection, FileSelectionToolbar, QuoteButton, SelectableLine } from "./FileSelection";
 import type { ListRef } from "nsh";
-import { openThread, requestBackend } from "../../store";
+import { backendUrl, composerDraft, openThread, requestBackend, setComposerDraft, workspaceMutationId } from "../../store";
 import { defaultWordWrap } from "../thread/markdown/MarkdownCodeBlock";
 import { HIcon } from "../header/HeaderIcons";
-import { highlightCode, resolveLanguage, tokenClass, type HighlightToken } from "../thread/markdown/highlight";
+import { tokenClass } from "../thread/markdown/highlight";
+import { sourceLines } from "./SourceView";
 import { revealIndex } from "./fileLineReveal";
 import { ChatMarkdown } from "../thread/markdown/ChatMarkdown";
-import { formatByteLength, previewLines, readFileContents, readFileFailureMessage, workspaceFileUrl } from "./filesLogic";
+import { formatByteLength, readFileContents, readFileFailureMessage } from "./filesLogic";
 import { filePreviewKind, hasRenderedMode, hostedInWebView, readsAsText, renderedToggleLabel, showsRawText, viewedNatively } from "./filePreviewKind";
 import { delimiterOf } from "./delimited";
 import { DelimitedTableView, HostedFileView, NotebookView, UnsupportedFileView } from "./FileViewers";
@@ -25,7 +27,6 @@ import { readWorkspaceBytes } from "./workspaceBytes";
 import { DocumentViewer } from "./DocumentViewer";
 import { AudioFileView } from "./RenderedViews";
 import { isLocalServer } from "../composer/folderDrop";
-import { backendUrl } from "../../store";
 import { createStableRows } from "../stableRows";
 import { measureInto, type PageRect } from "../rightPanel/nativeOcclusion";
 import { BinaryView } from "./BinaryView";
@@ -42,7 +43,6 @@ import { MermaidFileView, VideoFileView } from "./RenderedViews";
 import { officeFormat } from "./officeDocs";
 import { retainedBreadcrumbTrail as retainedTrail, trailChildOf } from "./folderTrail";
 import { useWorkspaceMutationRefresh } from "../coordinators/liveRefresh";
-import { workspaceMutationId } from "../../store";
 import { surfaceZoomTarget } from "../../shell/surfaceZoom";
 
 export interface FilePreviewProps {
@@ -100,8 +100,6 @@ export function FilePreview(props: FilePreviewProps) {
   const wrapOverride = signal<boolean | null>(null);
   const wrap = () => wrapOverride() ?? defaultWordWrap();
   const kind = () => filePreviewKind(props.relativePath);
-  const lines = signal<{ id: string; n: number; text: string; tokens: HighlightToken[] }[]>([]);
-  const stableLines = createStableRows<{ id: string; n: number; text: string; tokens: HighlightToken[] }>((line) => line.id);
   const list = signal<ListRef | null>(null);
   const byteLength = signal(0);
   const truncated = signal(false);
@@ -136,16 +134,13 @@ export function FilePreview(props: FilePreviewProps) {
     htmlRendered.set(props.line === undefined);
     folder.set(false);
     // Images, PDFs, audio, fonts and the formats with no viewer open from the file itself, not as text.
-    if (isImage() || !readsAsText(kind())) { state.set("ready"); lines.set([]); truncated.set(false); return; }
+    if (isImage() || !readsAsText(kind())) { state.set("ready"); truncated.set(false); return; }
     state.set("loading");
     try {
       const file = readFileContents(await rpc("projects.readFile", { cwd: props.cwd, relativePath: props.relativePath }));
       if (request !== generation) return;
-      const texts = previewLines(file.contents);
-      const tokens = highlightCode(texts.join("\n"), resolveLanguage(props.relativePath));
       // resolveProjectFileQueryData: an unsaved draft (a failed or not-yet-allowed write) shows over the file's read.
       source.set(untracked(() => unsavedDraft({ cwd: props.cwd, relativePath: props.relativePath })) ?? file.contents);
-      lines.set(stableLines(JSON.stringify([props.cwd, props.relativePath]), texts.map((text, index) => ({ id: String(index), n: index + 1, text, tokens: tokens[index] ?? [] }))));
       byteLength.set(file.byteLength);
       truncated.set(file.truncated);
       state.set("ready");
@@ -171,15 +166,6 @@ export function FilePreview(props: FilePreviewProps) {
     if (draft !== null && untracked(() => state() === "ready" && source() !== draft)) source.set(draft);
   });
 
-  // The line a palette or link asked for is scrolled to the middle of the view.
-  effect(() => {
-    const index = revealIndex(props.line, lines().length);
-    const current = list();
-    if (index === null || !current || state() !== "ready") return;
-    const frame = requestAnimationFrame(() => current.scrollToIndex({ index, animated: false, viewPosition: 0.5 }));
-    return () => cancelAnimationFrame(frame);
-  });
-
   // The source view: plain text, or markdown / a table while shown as source.
   const isFolder = () => folder() || (props.folderTrail !== undefined && state() === "loading");
   const hostFile = () => isHostPath(props.relativePath);
@@ -195,21 +181,32 @@ export function FilePreview(props: FilePreviewProps) {
   // R3: open in the read-only highlighted view (gutter, syntax colours, line comments); the plain editor only after Edit.
   const editMode = signal(false);
   const editable = () => canEdit() && editMode();
-  effect(() => { void props.relativePath; untracked(() => editMode.set(false)); });
+  effect(() => { void props.relativePath; void props.cwd; untracked(() => editMode.set(false)); });
+  // Derive the visible rows and the excerpt from the same revision, including unsaved edits.
+  const stableLines = createStableRows<ReturnType<typeof sourceLines>[number]>((line) => line.id);
+  const lines = computed(() => sourceVisible() && !editable()
+    ? stableLines(JSON.stringify([props.cwd, props.relativePath]), sourceLines(source(), props.relativePath)) : []);
+  // The line a palette or link asked for is scrolled to the middle of the view.
+  effect(() => {
+    const index = revealIndex(props.line, lines().length);
+    const current = list();
+    if (index === null || !current || state() !== "ready") return;
+    const frame = requestAnimationFrame(() => current.scrollToIndex({ index, animated: false, viewPosition: 0.5 }));
+    return () => cancelAnimationFrame(frame);
+  });
   // FilePreviewPanel's workspaceMutationId revision (minimal hook, shell-stores fix): a read-only text view re-reads after the
   // agent may have changed the workspace. An editable view keeps the user's text (FileEditor owns its own save state).
   useWorkspaceMutationRefresh({ enabled: () => !editable(), mutationId: () => workspaceMutationId(), refresh: () => { if (state() === "ready" && readsAsText(kind()) && !isImage()) void reloadContents(); }, resourceKey: () => `file:${props.cwd}:${props.relativePath}` });
   /** The text again, in place: the view's own toggles (rendered, wrap, table) stay as the user left them. */
   async function reloadContents() {
     const request = ++generation;
+    const previous = source();
     try {
       const file = readFileContents(await rpc("projects.readFile", { cwd: props.cwd, relativePath: props.relativePath }));
       if (request !== generation) return;
-      if (file.contents === untracked(source) && file.byteLength === untracked(byteLength) && file.truncated === untracked(truncated)) return;
-      const texts = previewLines(file.contents);
-      const tokens = highlightCode(texts.join("\n"), resolveLanguage(props.relativePath));
+      if (editable() || previous !== source() || unsavedDraft({ cwd: props.cwd, relativePath: props.relativePath }) !== null) return;
+      if (file.contents === source() && file.byteLength === byteLength() && file.truncated === truncated()) return;
       source.set(file.contents);
-      lines.set(stableLines(JSON.stringify([props.cwd, props.relativePath]), texts.map((text, index) => ({ id: String(index), n: index + 1, text, tokens: tokens[index] ?? [] }))));
       byteLength.set(file.byteLength);
       truncated.set(file.truncated);
     } catch { /* the shown text stays; the next mutation or a reopen reads again */ }
@@ -217,36 +214,53 @@ export function FilePreview(props: FilePreviewProps) {
   const gutter = () => Math.max(3, String(lines().length).length) * 8 + 16;
   const target = () => ({ cwd: props.cwd, relativePath: props.relativePath, kind: "file" as const });
   const fail = (message: string) => actionFailure.set(message);
-  // FilePreviewPanel's line comments (fileCommentAnnotations): a gutter press opens a draft under the line, saving it adds
-  // a "File comment" record to the open thread's composer and keeps it under its lines; Mod+Enter submits.
+  // Gutter presses still start inline comments. A selection can open the same form, or be
+  // quoted directly; a zero-note quote never leaves an empty annotation behind.
+  const selection = createFileSelection(props, () => sourceVisible() && !accessBlocked() ? source() : null, editable);
   const fileComments = signal<FileComment[]>([]);
-  const draft = signal<{ startLine: number; endLine: number } | null>(null);
-  const draftText = signal("");
+  effect(() => { void selection.scope(); fileComments.set([]); });
+  const draft = () => { const value = selection.current(); return value?.commenting ? value : null; };
+  const draftText = selection.note;
   const draftFocused = signal(false);
-  let anchorLine: number | null = null;
-  const inDraft = (n: number) => { const current = draft(); return current !== null && n >= current.startLine && n <= current.endLine; };
-  function startComment(n: number, extend: boolean) {
-    const from = extend && anchorLine !== null ? anchorLine : n;
-    anchorLine = from;
-    draft.set({ startLine: Math.min(from, n), endLine: Math.max(from, n) });
-    draftText.set("");
+  effect(() => { if (!draft()) draftFocused.set(false); });
+  function saveComment(action: "quote" | "comment") {
+    const comment = selection.submit(action);
+    if (comment) fileComments.update((all) => [...all, comment]);
   }
-  function saveComment() {
-    const current = draft();
-    const text = draftText().trim();
-    if (!current || !text) return;
-    const comment: FileComment = { id: nextFileCommentId(), ...current, text };
-    fileComments.update((all) => [...all, comment]);
+  function deleteComment(id: string) {
+    fileComments.update((all) => all.filter((comment) => comment.id !== id));
     const thread = openThread();
-    if (thread) attachExtraContext(thread.id, fileReviewCommentRecord(comment, props.relativePath, source()) as unknown as ExtraContextRecord);
-    draft.set(null);
-    draftText.set("");
+    if (!thread) return;
+    const contextId = toComposerContextId("review-comment_" + id);
+    const prompt = composerDraft();
+    const next = removeReviewCommentReference(prompt, contextId);
+    if (next !== prompt) setComposerDraft(next);
+    detachExtraContext(thread.id, contextId);
   }
-  function deleteComment(id: string) { fileComments.update((all) => all.filter((comment) => comment.id !== id)); }
   effect(() => {
     if (!draftFocused() || !draft()) return;
-    return keymap.bind("mod+enter", () => { if (draftText().trim().length > 0) saveComment(); }, { when: "always" });
+    return keymap.bind("mod+enter", () => { if (draftText().trim().length > 0) saveComment("comment"); }, { when: "always" });
   });
+  const commentForm = (range: FileLineRange) => (
+    <View class="gap-2 border-y border-border bg-card p-2" accessibilityLabel="New comment">
+      <Input
+        multiline
+        accessibilityLabel={`Comment on lines ${formatFileCommentRange(range.startLine, range.endLine)}`}
+        placeholder="Add a comment…"
+        value={draftText()}
+        onChange={(event) => draftText.set(event.value)}
+        onFocus={() => draftFocused.set(true)}
+        onBlur={() => draftFocused.set(false)}
+        onKeyPress={(event) => { if (event.key === "Escape") selection.cancel(); }}
+        class="min-h-16 w-full rounded-md border border-input bg-background px-2 py-1 text-sm text-foreground"
+      />
+      <View class="flex-row items-center justify-end gap-2">
+        <View role="button" accessibilityLabel="Cancel comment" onPress={() => selection.cancel()} class="h-6 items-center justify-center rounded-md px-2 hover:bg-accent"><Text class="text-xs text-foreground">Cancel</Text></View>
+        <QuoteButton selection={selection} onPress={() => saveComment("quote")} />
+        <View role="button" accessibilityLabel="Comment" disabled={draftText().trim() === ""} onPress={() => saveComment("comment")} class={`h-6 items-center justify-center rounded-md bg-primary px-2 ${draftText().trim() === "" ? "opacity-64" : ""}`}><Text class="text-xs text-primary-foreground">Comment</Text></View>
+      </View>
+    </View>
+  );
   async function openInEditor() {
     // useOpenInPreferredEditor: refused without the operate scope, a failure when no editor is installed.
     try { await openInPreferredEditor(absoluteFilePath(props.cwd, props.relativePath), rpc); actionFailure.set(""); }
@@ -332,9 +346,9 @@ export function FilePreview(props: FilePreviewProps) {
       {state() === "ready" && kind() === "office" && openXmlKind() ? <DocumentViewer kind={openXmlKind()!} cwd={props.cwd} relativePath={props.relativePath} {...(props.readBytes ? { readBytes: props.readBytes } : {})} /> : null}
       {state() === "ready" && kind() === "office" && officeFormat(props.relativePath) && !openXmlKind() ? <OfficeView cwd={props.cwd} relativePath={props.relativePath} format={officeFormat(props.relativePath)!} {...(props.readBytes ? { readBytes: props.readBytes } : {})} /> : null}
       {state() === "ready" && kind() === "mermaid" && mermaidRendered() ? <MermaidFileView text={source()} /> : null}
-      {state() === "ready" && kind() === "html" && htmlRendered() ? <HostedFileView kind="html" cwd={props.cwd} relativePath={props.relativePath} revision={() => (editable() ? 0 : workspaceMutationId())} onFailure={(message) => hostedFailure.set(message)} {...(props.readBytes ? { readBytes: props.readBytes } : {})} /> : null}
-      {largeText() ? <LargeTextView cwd={props.cwd} relativePath={props.relativePath} delimiter={kind() === "table" && tableRendered() ? delimiterOf(props.relativePath) : null} line={props.line} wrap={wrap} {...(props.readBytes ? { readBytes: props.readBytes } : {})} /> : null}
-      {editable() ? <FileEditor cwd={props.cwd} relativePath={props.relativePath} value={source} onInput={(text) => source.set(text)} line={props.line} onPendingChange={props.onPendingChange} /> : null}
+      {state() === "ready" && kind() === "html" && htmlRendered() ? <HostedFileView kind="html" cwd={props.cwd} relativePath={props.relativePath} revision={workspaceMutationId} onFailure={(message) => hostedFailure.set(message)} {...(props.readBytes ? { readBytes: props.readBytes } : {})} /> : null}
+      {largeText() && !accessBlocked() ? <LargeTextView cwd={props.cwd} relativePath={props.relativePath} delimiter={kind() === "table" && tableRendered() ? delimiterOf(props.relativePath) : null} line={props.line} wrap={wrap} {...(props.readBytes ? { readBytes: props.readBytes } : {})} /> : null}
+      {editable() ? <FileEditor cwd={props.cwd} relativePath={props.relativePath} value={source} onInput={(text) => source.set(text)} onSelection={selection.selectEditor} line={props.line} onPendingChange={props.onPendingChange} /> : null}
       {state() === "ready" && kind() === "notebook" ? <NotebookView text={source()} /> : null}
       {state() === "ready" && kind() === "table" && tableRendered() && !largeText() ? <DelimitedTableView text={source()} delimiter={delimiterOf(props.relativePath)} wrap={wrap} /> : null}
       {state() === "ready" && !isImage() && canRender() && rendered() ? (
@@ -345,12 +359,14 @@ export function FilePreview(props: FilePreviewProps) {
         <List ref={(node) => list.set(node)} each={lines()} keyExtractor={(line) => line.id} class="min-h-0 flex-1" contentClass="pb-4" testID="File preview">
           {(line) => (
             <View class="flex-col">
-            <View testID={props.line === line().n ? "Revealed line" : undefined} class={`min-h-5 flex-row ${props.line === line().n || inDraft(line().n) ? "bg-muted-40" : ""}`}>
+            <View testID={props.line === line().n ? "Revealed line" : undefined} class={`min-h-5 flex-row ${selection.contains(line().n) ? "bg-accent" : props.line === line().n ? "bg-muted-40" : ""}`}>
               {/* The gutter starts a comment on the line (a shift-press extends it from the last one pressed). */}
-              <View role="button" accessibilityLabel={`Comment on line ${line().n}`} onPress={(event) => startComment(line().n, event.modifiers.shift)} style={{ width: gutter() }} class="shrink-0 pr-3 hover:bg-accent-50">
+              <View role="button" accessibilityLabel={`Comment on line ${line().n}`} onPress={(event) => selection.selectLine(line().n, event.modifiers.shift, true)} style={{ width: gutter() }} class="shrink-0 pr-3 hover:bg-accent-50">
                 <Text class="text-right font-mono text-xs text-muted-foreground">{String(line().n)}</Text>
               </View>
-              <Text class={`min-w-0 flex-1 font-mono text-xs text-foreground ${wrap() ? "" : "truncate"}`}>{line().tokens.length === 0 ? (line().text || " ") : line().tokens.map((token) => <Text class={tokenClass(token.kind)}>{token.text}</Text>)}</Text>
+              <SelectableLine selection={selection} line={line().n}>
+                <Text class={`min-w-0 flex-1 font-mono text-xs text-foreground ${wrap() ? "" : "truncate"}`}>{line().tokens.length === 0 ? (line().text || " ") : line().tokens.map((token) => <Text class={tokenClass(token.kind)}>{token.text}</Text>)}</Text>
+              </SelectableLine>
             </View>
             {fileComments().filter((comment) => comment.endLine === line().n).map((comment) => (
               <View class="gap-1 border-y border-border bg-card px-3 py-2" accessibilityLabel="File comment">
@@ -359,29 +375,13 @@ export function FilePreview(props: FilePreviewProps) {
                 <View class="flex-row justify-end"><View role="button" accessibilityLabel="Delete comment" onPress={() => deleteComment(comment.id)} class="size-5 items-center justify-center rounded-md hover:bg-accent"><HIcon name="trash-2" size={12} /></View></View>
               </View>
             ))}
-            {draft() && draft()!.endLine === line().n ? (
-              <View class="gap-2 border-y border-border bg-card p-2" accessibilityLabel="New comment">
-                <Input
-                  multiline
-                  accessibilityLabel={`Comment on lines ${formatFileCommentRange(draft()!.startLine, draft()!.endLine)}`}
-                  placeholder="Add a comment…"
-                  value={draftText()}
-                  onChange={(event) => draftText.set(event.value)}
-                  onFocus={() => draftFocused.set(true)}
-                  onBlur={() => draftFocused.set(false)}
-                  onKeyPress={(event) => { if (event.key === "Escape") draft.set(null); }}
-                  class="min-h-16 w-full rounded-md border border-input bg-background px-2 py-1 text-sm text-foreground"
-                />
-                <View class="flex-row items-center justify-end gap-2">
-                  <View role="button" accessibilityLabel="Cancel comment" onPress={() => draft.set(null)} class="h-6 items-center justify-center rounded-md px-2 hover:bg-accent"><Text class="text-xs text-foreground">Cancel</Text></View>
-                  <View role="button" accessibilityLabel="Comment" disabled={draftText().trim() === ""} onPress={saveComment} class={`h-6 items-center justify-center rounded-md bg-primary px-2 ${draftText().trim() === "" ? "opacity-64" : ""}`}><Text class="text-xs text-primary-foreground">Comment</Text></View>
-                </View>
-              </View>
-            ) : null}
+            {draft()?.endLine === line().n ? commentForm(draft()!) : null}
             </View>
           )}
         </List>
       ) : null}
+      {editable() && draft() ? commentForm(draft()!) : null}
+      {selection.current() && !draft() ? <FileSelectionToolbar selection={selection} allowComment /> : null}
       {state() === "ready" && truncated() && !largeText() && !editable() && kind() !== "markdown" && kind() !== "mermaid" && kind() !== "html" ? <Text class="border-t border-border px-3 py-2 text-xs text-muted-foreground" testID="Large file notice">{`This file is too large to show in full. Showing the first ${formatByteLength(source().length)} of ${formatByteLength(byteLength())}.`}</Text> : null}
       </View>
       {showExplorer() ? (

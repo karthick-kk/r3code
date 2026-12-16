@@ -68,6 +68,220 @@ assets. Headers in each file name the upstream path they came from.
 - `t3ui/desktop/snapShotSounds.ts` — base64 of upstream
   `apps/web/src/assets/snap-shot-whoosh.mp3` and `snap-shot-click.mp3`.
 
+### Provider discovery and compatibility
+
+Model families, CLI compatibility, client identification and provider fixtures from `packages/contracts/src/model.ts` and `apps/server/src/provider/`.
+
+- `server-rs/src/agent_session_import.rs`
+- `server-rs/src/legacy_shells.rs`
+- `server-rs/src/provider/acp_executor.rs`
+- `server-rs/src/provider/claude_capabilities.rs`
+- `server-rs/src/provider/cli_discovery.rs`
+- `server-rs/src/provider/discovery.rs`
+- `server-rs/tools/mock-pi`
+
+### Database, projections and search
+
+Schema, indexes and data repairs from `apps/server/src/persistence/Migrations/` through 135; search visibility, decoded labels and tool image handling from `apps/server/src/orchestration-v2/` and `packages/shared/src/`. The RPC application also carries the thread, terminal and upload contracts.
+
+- `server-rs/src/application.rs`
+- `server-rs/src/database_maintenance.rs`
+- `server-rs/src/mcp_thread_search.rs`
+- `server-rs/src/message_commands.rs`
+- `server-rs/src/message_search_text.rs`
+- `server-rs/src/migration_069_073.rs`
+- `server-rs/src/migration_074_078.rs`
+- `server-rs/src/migration_079_083.rs`
+- `server-rs/src/migration_120_135.rs`
+- `server-rs/src/migration_120_135/tests.rs`
+- `server-rs/src/migration_history.rs`
+- `server-rs/src/migrations.rs`
+- `server-rs/src/orchestration_search.rs`
+- `server-rs/src/provider/ingest.rs`
+- `server-rs/src/queue_ops.rs`
+- `server-rs/src/runtime_bootstrap.rs`
+- `server-rs/src/tool_output_image_bytes.rs`
+
+### Thread groups and settings
+
+Thread and group contracts, fork rules, sidebar ordering, Labs labels and settings from `packages/contracts/src/`, `packages/client-runtime/src/` and the server and web applications. The shared store also carries attachment and chat contracts.
+
+- `server-rs/src/application/tests/thread_groups.rs`
+- `server-rs/src/event_bus.rs`
+- `server-rs/src/fork_commands.rs`
+- `server-rs/src/settings_defaults.json`
+- `server-rs/src/thread_commands.rs`
+- `server-rs/src/thread_commands/groups.rs`
+- `server-rs/src/thread_controls.rs`
+- `t3ui/components/Sidebar.tsx`
+- `t3ui/components/SidebarDraftRow.tsx`
+- `t3ui/components/SidebarThreadRow.tsx`
+- `t3ui/components/sidebar/ThreadGroupDialog.tsx`
+- `t3ui/components/sidebar/ThreadGroupsFixture.tsx`
+- `t3ui/components/sidebar/ThreadGroupsUI.test.tsx`
+- `t3ui/components/sidebar/sidebarModel.ts`
+- `t3ui/components/sidebar/threadActions.ts`
+- `t3ui/components/sidebar/threadGroups.test.ts`
+- `t3ui/components/sidebar/threadGroups.ts`
+- `t3ui/pages/settings/Panel.tsx`
+- `t3ui/pages/settings/SettingsControls.test.tsx`
+- `t3ui/pages/settings/SettingsControlsFixture.tsx`
+- `t3ui/pages/settings/ThreadGroupsSettings.test.ts`
+- `t3ui/pages/settings/settingsSearch.ts`
+- `t3ui/pages/settings/settingsSearchAvailability.ts`
+- `t3ui/pages/settings/settingsSync.ts`
+- `t3ui/store.ts`
+
+### File attachments
+
+Route-specific upload limits, streaming, claims and compatible size fields from `chatAttachment.ts`, `assets.ts`, `environment.ts`, server HTTP and WebSocket handlers, and client runtime attachment rules.
+
+- `server-rs/src/attachment_asset.rs`
+- `server-rs/src/attachment_http.rs`
+- `server-rs/src/attachment_http/direct_tests.rs`
+- `server-rs/src/attachment_http/space.rs`
+- `server-rs/src/attachment_store.rs`
+- `server-rs/src/attachment_store/contract.rs`
+- `server-rs/src/attachment_store/large_tests.rs`
+- `server-rs/src/auth_http.rs`
+- `server-rs/src/http_server.rs`
+- `t3ui/attachmentPipeline.test.ts`
+- `t3ui/backend/attachments.ts`
+- `t3ui/components/composer/attachmentIntake.ts`
+- `t3ui/components/thread/MessageMedia.tsx`
+- `t3ui/components/thread/mediaLayout.ts`
+- `t3ui/largeAttachments.test.ts`
+
+### Terminal
+
+Wire formats and behavior from `packages/contracts/src/terminal.ts`, server terminal manager and output protocol, and the web terminal drawer, find bar and Ghostty adapter.
+
+- `server-rs/src/output_window.rs`
+- `server-rs/src/terminal.rs`
+- `server-rs/src/terminal/history.rs`
+- `server-rs/src/terminal/input.rs`
+- `server-rs/src/terminal/parity_tests.rs`
+- `server-rs/src/terminal/replay.rs`
+- `server-rs/src/terminal/stream.rs`
+- `t3ui/components/terminal/TerminalDocumentFixture.tsx`
+- `t3ui/components/terminal/TerminalDrawer.tsx`
+- `t3ui/components/terminal/TerminalPanel.tsx`
+- `t3ui/components/terminal/TerminalTypingFixture.tsx`
+- `t3ui/components/terminal/terminalDocument.ts`
+- `t3ui/components/terminal/terminalFind.test.ts`
+- `t3ui/components/terminal/terminalFind.ts`
+- `t3ui/components/terminal/terminalFindPage.test.mjs`
+- `t3ui/components/terminal/terminalFindPage.ts`
+- `t3ui/components/terminal/terminalMessages.test.ts`
+- `t3ui/components/terminal/terminalMessages.ts`
+- `t3ui/components/terminal/terminalReplay.test.ts`
+- `t3ui/components/terminal/terminalReplay.ts`
+- `t3ui/components/terminal/terminalTyping.test.tsx`
+- `t3ui/components/terminal/terminalTyping.ts`
+
+### File selections and composer contexts
+
+File viewer interactions, excerpt formatting, context records and draft restoration from `apps/web/src/components/files/`, `packages/contracts/src/composerContext.ts` and shared review formatting.
+
+- `server-rs/src/composer_context.rs`
+- `t3ui/components/composer/contextChips.test.ts`
+- `t3ui/components/composer/contextChips.ts`
+- `t3ui/components/composer/contextChipsSend.test.ts`
+- `t3ui/components/files/FileEditor.tsx`
+- `t3ui/components/files/FilePreview.tsx`
+- `t3ui/components/files/FileQuoteFixture.tsx`
+- `t3ui/components/files/FileSelection.test.tsx`
+- `t3ui/components/files/FileSelection.tsx`
+- `t3ui/components/files/FileViewers.tsx`
+- `t3ui/components/files/FilesPanel.tsx`
+- `t3ui/components/files/LargeTextView.tsx`
+- `t3ui/components/files/fileComments.ts`
+
+### Subagents
+
+Launcher, panel labels, lineage and reconciliation from the web right panel and `packages/client-runtime/src/state/threadSubagents.ts`.
+
+- `t3ui/components/rightPanel/RightPanel.tsx`
+- `t3ui/components/rightPanel/SubagentsFixture.tsx`
+- `t3ui/components/rightPanel/SubagentsPanel.test.tsx`
+- `t3ui/components/rightPanel/SubagentsPanel.tsx`
+- `t3ui/components/rightPanel/launcherLogic.test.ts`
+- `t3ui/components/rightPanel/launcherLogic.ts`
+- `t3ui/components/rightPanel/panelLogic.test.ts`
+- `t3ui/components/rightPanel/panelLogic.ts`
+- `t3ui/components/rightPanel/subagentsLogic.test.ts`
+- `t3ui/components/rightPanel/subagentsLogic.ts`
+
+### Speech and dictation
+
+Speech contracts and protocol examples from `packages/contracts/src/speech.ts`, shared PCM encoding, client voice input and `apps/server/src/speech/`.
+
+- `server-rs/src/speech_worker.mjs`
+- `server-rs/src/voice_http.rs`
+- `server-rs/src/voice_stream_tests.rs`
+- `server-rs/src/voice_transcribe.rs`
+- `server-rs/tests/fixtures/mock_speech.mjs`
+- `server-rs/tests/speech_worker.test.mjs`
+- `t3ui/components/Composer.tsx`
+- `t3ui/components/composer/dictation.ts`
+- `t3ui/components/composer/dictationRecorder.test.ts`
+- `t3ui/components/composer/liveSpeech.test.ts`
+- `t3ui/components/composer/liveSpeech.ts`
+- `t3ui/components/composer/sharedDictation.ts`
+- `t3ui/pages/settings/voice/voiceApi.ts`
+
+### Issues and environment controls
+
+Issue and reaction contracts and labels from `packages/contracts/src/` and web issue and settings controls.
+
+- `t3ui/components/SettingsLayout.tsx`
+- `t3ui/components/issue/IssueCommentComposer.tsx`
+- `t3ui/components/issue/IssueControls.test.tsx`
+- `t3ui/components/issue/IssueDetailPanel.tsx`
+- `t3ui/components/issue/IssueListFilterPickers.tsx`
+- `t3ui/components/issue/IssueSavedViewsMenu.tsx`
+- `t3ui/components/issue/IssueThreadLinks.tsx`
+- `t3ui/components/issue/issueLogic.test.ts`
+- `t3ui/components/issue/issueLogic.ts`
+- `t3ui/pages/Issues.tsx`
+- `t3ui/pages/settings/IssueTrackerSettings.tsx`
+- `t3ui/pages/settings/environments/AccessPanel.tsx`
+
+### Thread and review UI
+
+Web chat, pull request timeline, side thread controls, issue links and corresponding display copy.
+
+- `t3ui/components/banners/BannerLane.test.tsx`
+- `t3ui/components/banners/BannerLane.tsx`
+- `t3ui/components/banners/BannerLaneFixture.tsx`
+- `t3ui/components/pullRequest/PullRequestSummaryTab.tsx`
+- `t3ui/components/pullRequest/PullRequestTimelineTab.tsx`
+- `t3ui/components/pullRequest/pullRequestTimeline.logic.ts`
+- `t3ui/components/pullRequest/pullRequestTimeline.test.ts`
+- `t3ui/components/sideChat/SideChat.test.tsx`
+- `t3ui/components/sideChat/SideChatPane.tsx`
+- `t3ui/components/thread/markdown/ChatMarkdown.tsx`
+
+### Startup recovery
+
+Startup recovery offers and corresponding UI behavior from the T3 desktop application; the download target is R3.
+
+- `t3ui/components/coordinators/connection.logic.ts` — connection phases, labels and version comparison.
+- `t3ui/components/coordinators/connection.logic.test.ts`
+- `t3ui/environments/autoBalanceUpdates.ts` — server update notifications and labels.
+- `t3ui/pages/settings/environmentIdentification.ts` — appearance options and build stage labels.
+- `t3ui/pages/settings/environmentIdentification.test.ts`
+- `t3ui/desktop/githubReleases.ts`
+- `t3ui/desktop/startupRecovery.test.ts`
+- `t3ui/desktop/startupRecovery.ts`
+
+### Theme utilities
+
+NSH utility names and test expectations based on the T3 theme contract and UI components listed above.
+
+- `t3ui/theme-class-usage.json`
+- `t3ui/theme-classes.test.ts`
+
 ### Upstream assets (icons and glyphs)
 
 Extracted from the upstream app or its icon set; names and shapes are upstream's.
@@ -78,11 +292,8 @@ Extracted from the upstream app or its icon set; names and shapes are upstream's
 - `t3ui/components/files/viewers/` — the bundled document-viewer pages and their
   SVG parts/assets, generated by `third_party/doc-viewer` from doc-viewer
   sources.
-- `t3ui/theme.json` — theme token names, CSS variable names and the light/dark
-  value structure follow upstream's theme contract. Note: the colour values
-  themselves are R3's; the token vocabulary and JSON schema are upstream's, so
-  the file is held as T3-derived to be safe. If the colour data is confirmed
-  R3-original, this file may move to AGPL with the schema documented instead.
+- `t3ui/theme.json` — theme tokens, CSS variables and light/dark colors generated
+  from the web stylesheet and shared palettes, including R3's opaque composites.
 - `theme/index.css` and `theme/themePalettes.ts`, staged into every bundle by
   the build (`Resources/theme` on macOS, `theme/` in the Linux AppDir) —
   copied verbatim at build time from upstream `apps/web/src/index.css` and

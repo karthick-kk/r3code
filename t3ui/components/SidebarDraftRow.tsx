@@ -1,5 +1,5 @@
 import { colorScheme, signal, Text, token, View } from "nsh";
-import { allProjects, discardDraft, draftSummary } from "../store";
+import { allProjects, discardDraft, draftSummary, draftThreadGroup } from "../store";
 import type { Thread } from "../store";
 import { Icon } from "./Icons";
 import { sidebarProjectIdentity } from "./SidebarUtils";
@@ -16,6 +16,7 @@ export function SidebarDraftRow(props: { thread: () => Thread; active: boolean; 
   const focusIn = () => { clearTimeout(blurTimer); focused.set(true); };
   const focusOut = () => { clearTimeout(blurTimer); blurTimer = setTimeout(() => focused.set(false), 200); };
   const project = () => allProjects().find((item) => item.id === props.thread().projectId);
+  const group = () => draftThreadGroup(props.thread());
   const identity = () => sidebarProjectIdentity(project()?.name ?? "", colorScheme(), token("sidebar"));
   const preview = () => {
     const summary = draftSummary(props.thread().id);
@@ -58,7 +59,7 @@ export function SidebarDraftRow(props: { thread: () => Thread; active: boolean; 
               <Text class="text-[8px] font-bold" style={{ color: identity().colors[0] }}>{identity().label}</Text>
             </View>
           ) : null}
-          <Text class="min-w-0 flex-1 truncate text-xs font-medium text-secondary-label">{project()?.name ?? ""}</Text>
+          <Text class="min-w-0 flex-1 truncate text-xs font-medium text-secondary-label">{[group()?.name, project()?.name].filter(Boolean).join(" · ")}</Text>
           <Presence when={() => hovered() || focused()} ms={DURATION_DEFAULT_MS}>{(closing) => (
             <View
               role="button"

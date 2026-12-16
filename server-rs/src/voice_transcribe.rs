@@ -1,30 +1,44 @@
-//! Cloud speech request decoding and provider transport.
+//! Shared transcription options, upload decoding and provider transport.
+use super::{CustomWord as Word, SPEECH_MAX_OPTIONS_BYTES};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::{collections::HashSet, time::Duration};
-use unicode_normalization::UnicodeNormalization;
+use std::time::Duration;
 
 const MAX_PCM: usize = 16_000 * 4 * 300;
-pub const MAX_BODY: usize = MAX_PCM + 128_000 + 4;
+pub const MAX_BODY: usize = MAX_PCM + SPEECH_MAX_OPTIONS_BYTES + 4;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Options {
     speech_language: String,
     speech_translate_to_english: bool,
-    speech_custom_words: Vec<Word>,
+    pub(super) speech_custom_words: Vec<Word>,
+    #[serde(default)]
+    speech_hints: Vec<String>,
     speech_remove_filler_words: bool,
     #[serde(default)]
     speech_correction_word: Option<String>,
     #[serde(default = "yes")]
-    speech_silence_filtering: bool,
+    pub(super) speech_silence_filtering: bool,
 }
-#[derive(Deserialize)]
-struct Word {
-    term: String,
-    aliases: Vec<String>,
+
+impl Options {
+    pub(super) fn valid(&self) -> bool {
+        (2..=16).contains(&self.speech_language.chars().count())
+            && self
+                .speech_correction_word
+                .as_ref()
+                .is_none_or(|s| s.chars().count() <= 50)
+            && self.speech_hints.len() <= 8
+            && self
+                .speech_hints
+                .iter()
+                .all(|s| (1..=50).contains(&s.encode_utf16().count()))
+            && super::validate_custom_words(&self.speech_custom_words)
+    }
 }
+
 fn yes() -> bool {
     true
 }
@@ -34,31 +48,12 @@ pub(super) fn decode(body: &[u8]) -> Result<(Options, Vec<u8>), ()> {
         return Err(());
     }
     let n = u32::from_le_bytes(body[..4].try_into().unwrap()) as usize;
-    if n > 128_000 || 4 + n >= body.len() {
+    if n > SPEECH_MAX_OPTIONS_BYTES || 4 + n >= body.len() {
         return Err(());
     }
     let options: Options = serde_json::from_slice(&body[4..4 + n]).map_err(|_| ())?;
-    let _ = options.speech_translate_to_english;
-    if !(2..=16).contains(&options.speech_language.chars().count())
-        || options.speech_custom_words.len() > 100
-        || options
-            .speech_correction_word
-            .as_ref()
-            .is_some_and(|s| s.chars().count() > 50)
-    {
+    if !options.valid() {
         return Err(());
-    }
-    let mut seen = HashSet::new();
-    for word in &options.speech_custom_words {
-        if word.aliases.len() > 8 {
-            return Err(());
-        }
-        for s in std::iter::once(&word.term).chain(&word.aliases) {
-            let key: String = s.trim().nfc().collect::<String>().to_lowercase();
-            if s.chars().count() > 50 || key.is_empty() || !seen.insert(key) {
-                return Err(());
-            }
-        }
     }
     let pcm = &body[4 + n..];
     if pcm.is_empty() || pcm.len() > MAX_PCM || !pcm.len().is_multiple_of(4) {
@@ -98,11 +93,13 @@ pub(super) fn native_options(options: &Options) -> Value {
     if options.speech_translate_to_english && options.speech_language != "en" {
         result["task"] = json!("translate");
         result["targetLanguage"] = json!("en");
-    } else if !options.speech_custom_words.is_empty() {
+    } else if !options.speech_hints.is_empty() || !options.speech_custom_words.is_empty() {
+        // Hints steer recognition only. They are not aliases in the transcript.
         result["vocabulary"] = json!(options
-            .speech_custom_words
+            .speech_hints
             .iter()
-            .map(|w| &w.term)
+            .chain(options.speech_custom_words.iter().map(|w| &w.term))
+            .take(100)
             .collect::<Vec<_>>());
     }
     result
@@ -294,53 +291,9 @@ pub async fn transcribe(
     Ok(postprocess(text, &options))
 }
 pub(super) fn postprocess(text: &str, options: &Options) -> String {
-    let mut text = text.to_owned();
-    // Dictionary boundaries include Unicode marks and connector punctuation, as in
-    // the upstream JavaScript Unicode property expression.
-    let dictionary_word = regex::Regex::new(r"^[\p{L}\p{M}\p{N}\p{Pc}]$").unwrap();
-    let filler_word = regex::Regex::new(r"^[\p{L}\p{N}_]$").unwrap();
-    let mut spellings: Vec<_> = options
-        .speech_custom_words
-        .iter()
-        .flat_map(|w| {
-            std::iter::once(&w.term)
-                .chain(&w.aliases)
-                .map(move |s| (s, &w.term))
-        })
-        .collect();
-    spellings.sort_by_key(|(s, _)| std::cmp::Reverse(s.len()));
-    if !spellings.is_empty() {
-        let pattern = spellings
-            .iter()
-            .map(|(s, _)| regex::escape(s))
-            .collect::<Vec<_>>()
-            .join("|");
-        let re = regex::Regex::new(&format!(r"(?i)({pattern})")).unwrap();
-        let original = text.clone();
-        let mut out = String::new();
-        let mut pos = 0;
-        for m in re.find_iter(&original) {
-            let left = original[..m.start()].chars().next_back();
-            let right = original[m.end()..].chars().next();
-            if left.is_some_and(|c| dictionary_word.is_match(&c.to_string()))
-                || right.is_some_and(|c| dictionary_word.is_match(&c.to_string()))
-            {
-                continue;
-            }
-            out.push_str(&original[pos..m.start()]);
-            out.push_str(
-                spellings
-                    .iter()
-                    .find(|(s, _)| s.to_lowercase() == m.as_str().to_lowercase())
-                    .map(|(_, term)| term.as_str())
-                    .unwrap_or(m.as_str()),
-            );
-            pos = m.end();
-        }
-        out.push_str(&original[pos..]);
-        text = out;
-    }
+    let mut text = super::apply_custom_word_aliases(text, &options.speech_custom_words);
     if options.speech_remove_filler_words {
+        let filler_word = regex::Regex::new(r"^[\p{L}\p{N}_]$").unwrap();
         let mut words = vec![
             "uh", "uhm", "umm", "uhh", "uhhh", "ehh", "ehm", "ahm", "hmm", "hm", "mmm", "хм", "ммм",
         ];

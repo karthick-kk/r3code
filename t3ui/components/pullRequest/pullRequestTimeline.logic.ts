@@ -13,8 +13,8 @@ const orNull = (value: string) => (value === "" ? null : value);
 
 export interface TimelineReplyAvailability { moreReplies: number; hasMoreReplies: boolean; url: string | null }
 
-export interface TimelineThread extends TimelineReplyAvailability {
-  path: string; line: number | null; isResolved: boolean; isOutdated: boolean; replies: TimelineEvent[];
+export interface TimelineThread extends TimelineReplyAvailability, Pick<ReviewThread, "id" | "path" | "line" | "isResolved" | "isOutdated" | "canResolve"> {
+  replies: TimelineEvent[];
 }
 
 export interface TimelineEvent {
@@ -115,7 +115,7 @@ export function buildPullRequestTimelineEvents(detail: Pick<PullRequestDetailDat
       if (item.kind === "comment") return commentEvent(item.comment);
       return {
         ...commentEvent(item.root),
-        thread: { path: item.thread.path, line: item.thread.line, isResolved: item.thread.isResolved, isOutdated: item.thread.isOutdated, replies: item.replies.map(commentEvent), moreReplies: item.moreReplies, hasMoreReplies: item.hasMoreReplies, url: item.url },
+        thread: { id: item.thread.id, path: item.thread.path, line: item.thread.line, isResolved: item.thread.isResolved, isOutdated: item.thread.isOutdated, canResolve: item.thread.canResolve, replies: item.replies.map(commentEvent), moreReplies: item.moreReplies, hasMoreReplies: item.hasMoreReplies, url: item.url },
       };
     }),
     ...(detail.mergedAt ? [lifecycle("merged", detail.mergedAt)] : []),

@@ -18,6 +18,7 @@ import { changeRequestWords, stackBadgePresentation } from "./sidebar/threadPull
 import { listRowEnterStyle, MotionLoop } from "./motion/Motion";
 import { sidebarRowTravel, statusPulse } from "./motion/motionTokens";
 import { trackOpenChange, useOverlayOpen } from "./rightPanel/nativeOcclusion";
+import { threadGroupDialog, visibleThreadGroup } from "./sidebar/threadGroups";
 import { requestCustomSnooze } from "./sidebar/CustomSnoozeDialog";
 import { configLoaded } from "./sidebar/serverFacts";
 import { Glyph } from "./sidebar/SidebarGlyph";
@@ -344,7 +345,20 @@ export function SidebarThreadRow(props: {
     return token("foreground");
   };
 
-  const accessibleLabel = () => [thread().title, top()?.label ?? null, props.projectName ?? null].filter(Boolean).join(", ");
+  const group = () => visibleThreadGroup(thread());
+  const accessibleLabel = () => [thread().title, top()?.label ?? null, props.projectName ?? null, group()?.name].filter(Boolean).join(", ");
+  const groupMark = () => group() ? (
+    <View
+      role="button"
+      accessibilityLabel={`Show group ${group()!.name}`}
+      tooltip={<Tip delay={THREAD_LIST_TOOLTIP_DELAY_MS} label={`Show group ${group()!.name}`} />}
+      class="h-5 max-w-[92px] flex-row items-center gap-1 rounded-md bg-muted px-1 hover:bg-accent"
+      onPress={() => threadGroupDialog.set({ kind: "members", thread: thread() })}
+    >
+      <Glyph name="layers" size={12} />
+      <Text class="min-w-0 truncate text-xs text-sidebar-foreground">{group()!.name}</Text>
+    </View>
+  ) : null;
 
   const dismissWoke = () => {
     const at = threadWokeAt(thread(), Date.now());
@@ -662,6 +676,7 @@ export function SidebarThreadRow(props: {
             {props.projectName ? <ProjectTile name={props.projectName} projectId={thread().projectId} /> : null}
             {pinMark()}
             {remoteMachineMark()}
+            {groupMark()}
             <Text class="min-w-0 flex-1 truncate text-xs font-normal text-secondary-label">{props.projectName ?? ""}</Text>
             {slot()}
           </View>
@@ -683,6 +698,7 @@ export function SidebarThreadRow(props: {
             {metaLineEmpty() ? <SidebarProviderStack thread={thread()} /> : null}
             {pinMark()}
             {remoteMachineMark()}
+            {groupMark()}
             {slot()}
           </View>
           {metaLine()}
@@ -701,6 +717,7 @@ export function SidebarThreadRow(props: {
         {title()}
         {pinMark()}
         {remoteMachineMark()}
+        {groupMark()}
         {terminalMark()}
         {slot()}
       </View>

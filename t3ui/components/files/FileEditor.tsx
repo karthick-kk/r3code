@@ -1,13 +1,12 @@
 // The editable source of a file (FilePreviewPanel.tsx EditableFileSurface): the text is edited in place and written back by the
-// file's save session after a pause (fileSave.ts), and again when the tab goes away. The web app edits in a code editor with
-// syntax colours and a line gutter; this is a plain multiline field in the code font, which keeps the keyboard in an ordinary
-// input (a focused field that is removed leaves no key bindings behind, unlike the composer's rich editor).
-import { effect } from "nsh";
+// file's save session after a pause (fileSave.ts), and again when the tab goes away.
+import { computed, effect } from "nsh";
 import { Editor } from "nsh/base";
 import type { EditorRef } from "nsh/base";
 import { codeTextStyle } from "../../typography";
 import { scaledFor } from "../../shell/surfaceZoom";
 import { noteUnsavedEdit, fileSaveSessions } from "./fileSaveRuntime";
+import { selectedEditorLines, type FileLineRange } from "./fileComments";
 
 /** The offset of the start of one-based line `line` in `text` (clamped); the caret goes there when a file is opened at a line. */
 export function lineStartOffset(text: string, line: number | undefined): number | undefined {
@@ -28,6 +27,7 @@ export interface FileEditorProps {
   value: () => string;
   onInput: (text: string) => void;
   line?: number | undefined;
+  onSelection: (range: FileLineRange | null, collapse: () => void) => void;
   onPendingChange?: ((relativePath: string, pending: boolean) => void) | undefined;
 }
 
@@ -37,9 +37,11 @@ export function FileEditor(props: FileEditorProps) {
   // R3: a real code editor (nsh/base Editor): line numbers, syntax colours by file name, folding, find. Font and size
   // follow the code font setting, the app zoom and the files surface zoom (Cmd+/- over the file).
   const line = props.line;
+  let editor: EditorRef | undefined;
+  const lineCount = computed(() => props.value().split(/\r\n|\r|\n/).length);
   return (
     <Editor
-      ref={(node: EditorRef) => { if (line !== undefined && Number.isFinite(line) && line >= 2) node.goToLine(Math.floor(line) - 1); }}
+      ref={(node: EditorRef) => { editor = node; if (node && line !== undefined && Number.isFinite(line) && line >= 2) node.goToLine(Math.floor(line) - 1); }}
       accessibilityLabel={`Edit ${props.relativePath}`}
       testID="File editor"
       value={props.value()}
@@ -48,6 +50,12 @@ export function FileEditor(props: FileEditorProps) {
       fontSize={scaledFor("files", codeTextStyle().fontSize)}
       lineHeight={scaledFor("files", 20)}
       class="min-h-0 flex-1 bg-transparent"
+      onSelectionChange={({ selections }) => {
+        const head = selections.at(-1)?.head;
+        props.onSelection(selectedEditorLines(selections, lineCount()), () => {
+          if (head) editor?.setSelections([{ anchor: head, head }]);
+        });
+      }}
       onChange={(event) => {
         props.onInput(event.value);
         noteUnsavedEdit({ cwd: props.cwd, relativePath: props.relativePath }, event.value);

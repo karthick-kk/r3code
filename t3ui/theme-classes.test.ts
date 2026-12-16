@@ -18,12 +18,12 @@ const fontSizes = new Set(Object.keys((nshConfig as { tailwind?: { fontSize?: Re
 // Classes that cannot be fixed through the theme and need a component edit (owner: file in the key's
 // comment). Key is `<file relative to t3ui>::<class>`. Remove an entry when its component is fixed;
 // the test also fails on a stale entry so this list cannot rot.
-export const NEEDS_COMPONENT_EDIT: Record<string, string> = {
-  "components/rightPanel/RightPanel.tsx::bg-background/88": "rightPanel: deliberate. A backdrop over live content has no fixed base to flatten against, so the alpha is compensated instead: NSH squares 0.88 to the reference's 0.77",
-};
+export const NEEDS_COMPONENT_EDIT: Record<string, string> = {};
 
 // Strings that look like classes but are identifiers (icon names, panel ids, keys).
 const NOT_CLASSES = new Set(["text-search", "text-generation", "text-generation-model", "text-generators",
+  // SVG attributes and WebView CSS declarations, not NSH utilities.
+  "stroke-width", "stroke-linecap", "stroke-linejoin", "box-sizing:border-box",
   // OpenDocument XML names read by components/files/officeDocs.ts.
   "style:text-properties", "style:text-underline-style", "style:text-line-through-style", "text:outline-level"]);
 

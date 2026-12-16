@@ -2,7 +2,7 @@
 use crate::{
     event_bus::EventBus,
     event_store::{self, Event, Receipt},
-    thread_commands::{CommitResult, ThreadCommitError},
+    thread_commands::{groups, CommitResult, ThreadCommitError},
 };
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
@@ -39,6 +39,7 @@ pub fn fork_thread_ordered_checked<F>(
 where
     F: FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<()>,
 {
+    let groups_fork = !cmd.side_chat && groups::enabled(bus);
     bus.commit_with(|tx| {
         check(tx)?;
         if let Some(receipt) = event_store::get_receipt(tx, cmd.command_id, "thread")? { return Ok((CommitResult { receipt, committed: false }, vec![])); }
@@ -56,7 +57,7 @@ where
             _ => None,
         };
         let run = run_id.as_deref().and_then(|id| runs.iter().find(|r| r["id"] == id));
-        let mut error = if source.is_none() { Some(format!("Thread {} was not found.", cmd.source_thread_id)) } else if cmd.side_chat && source.as_ref().is_some_and(|s| !s["deletedAt"].is_null()) { Some(format!("Thread {} was deleted.",cmd.source_thread_id)) } else { None };
+        let mut error = if source.is_none() { Some(format!("Thread {} was not found.", cmd.source_thread_id)) } else if source.as_ref().is_some_and(|s| !s["deletedAt"].is_null()) { Some(format!("Thread {} was deleted.",cmd.source_thread_id)) } else { None };
         if error.is_none() && cmd.side_chat && source.as_ref().unwrap()["worktreePath"].is_null() {
             let latest = runs.iter().filter(|r| r["status"] != "queued" && !(r["status"] == "cancelled" && r["startedAt"].is_null())).max_by(|a,b| {
                 let at = a["completedAt"].as_str().unwrap_or("\u{10ffff}"); let bt = b["completedAt"].as_str().unwrap_or("\u{10ffff}"); at.cmp(bt).then_with(|| a["ordinal"].as_i64().cmp(&b["ordinal"].as_i64()))
@@ -70,10 +71,24 @@ where
         let mut receipt=Receipt { command_id:cmd.command_id.into(),aggregate_kind:"thread".into(),aggregate_id:cmd.target_thread_id.into(),command_type:"thread.fork".into(),accepted_at:now.into(),result_sequence:event_store::latest_application_sequence(tx)?,status:if error.is_some(){"rejected"}else{"accepted"}.into(),error };
         if !event_store::insert_receipt_if_absent(tx,&receipt)? { return Err(ThreadCommitError::CommandIdUsedByProject); }
         if receipt.error.is_some() { return Ok((CommitResult{receipt,committed:false},vec![])); }
-        let mut target=source.unwrap();
+        let mut target = source.unwrap();
+        // The source is locked until the target, transfer and any new membership all commit.
+        let mut grouped_source = None;
+        if groups_fork && target["group"].is_null() {
+            if let Some(group) = groups::ThreadGroup::new_for(&target) {
+                target["group"] = json!(group);
+                grouped_source = Some(target.clone());
+            }
+        }
         let source_title=target["title"].as_str().unwrap_or("").to_string();
         let root=target["lineage"]["rootThreadId"].clone();
-        if let Some(obj)=target.as_object_mut() { obj.remove("delegatedFrom"); }
+        if let Some(obj) = target.as_object_mut() {
+            obj.remove("delegatedFrom");
+            obj.remove("workflowRun");
+            if !groups_fork || obj.get("group").is_some_and(Value::is_null) {
+                obj.remove("group");
+            }
+        }
         if let Some(prs)=target.get_mut("pullRequests").and_then(Value::as_array_mut) { for pr in prs { if let Some(o)=pr.as_object_mut() { o.remove("watch"); } } }
         for key in ["titleRegeneration","activeProviderThreadId","archivedAt","settledOverride","settledAt","snoozedUntil","snoozedAt","lastSnoozeWakeAt","pinnedAt","pinOrderKey","activeOrderKey","autoSettleDisabledAt","guestShare","lastVisitedAt","opens","deletedAt"] { target[key]=Value::Null; }
         target["id"]=json!(cmd.target_thread_id); target["title"]=json!(cmd.title.map(str::to_owned).unwrap_or_else(||format!("{source_title} fork"))); target["titleRenamed"]=json!(false); target["createdBy"]=json!(cmd.created_by); target["creationSource"]=cmd.creation_source.clone(); target["createdAt"]=json!(now); target["updatedAt"]=json!(now);
@@ -93,7 +108,29 @@ where
         let source_provider=run.and_then(|r|r["providerInstanceId"].as_str()).or_else(||target["providerInstanceId"].as_str());
         let mut transfer=json!({"id":transfer_id,"type":"fork","sourceThreadId":cmd.source_thread_id,"targetThreadId":cmd.target_thread_id,"sourcePoint":source_point,"basePoint":null,"sourceProviderInstanceId":source_provider,"targetProviderInstanceId":null,"targetRunId":null,"status":"pending","resolution":null,"createdBy":cmd.created_by,"error":if strong {None} else {Some("Source provider thread does not expose a strong native thread ref.")},"createdAt":now,"updatedAt":now,"consumedAt":null});
         if strong && run.is_some_and(|r| matches!(r["status"].as_str(),Some("completed"|"waiting"))) { if let Some(t)=turn { if let Some(usage)=t.get("turnTokenUsage") { transfer["sourceTokenUsage"]=usage.clone(); } } }
-        let events:Vec<Event>=[("thread.created",target.clone()),("context-transfer.created",transfer.clone())].into_iter().enumerate().map(|(i,(kind,payload))|Event{id:event_ids[i].into(),aggregate_kind:"thread".into(),stream_id:cmd.target_thread_id.into(),event_type:kind.into(),occurred_at:now.into(),command_id:Some(cmd.command_id.into()),causation_event_id:None,correlation_id:Some(cmd.command_id.into()),actor_kind:if cmd.command_id.starts_with("provider:"){"provider"}else if cmd.command_id.starts_with("server:"){"server"}else{"client"}.into(),payload,metadata:json!({})}).collect();
+        let event = |id: &str, stream: &str, kind: &str, payload: Value| Event {
+            id: id.into(),
+            aggregate_kind: "thread".into(),
+            stream_id: stream.into(),
+            event_type: kind.into(),
+            occurred_at: now.into(),
+            command_id: Some(cmd.command_id.into()),
+            causation_event_id: None,
+            correlation_id: Some(cmd.command_id.into()),
+            actor_kind: if cmd.command_id.starts_with("provider:") { "provider" }
+                else if cmd.command_id.starts_with("server:") { "server" } else { "client" }.into(),
+            payload,
+            metadata: json!({}),
+        };
+        let mut events = vec![event(event_ids[0], cmd.target_thread_id, "thread.created", target.clone())];
+        if let Some(source) = grouped_source {
+            tx.execute(
+                "UPDATE orchestration_v2_projection_threads SET payload_json=?2 WHERE thread_id=?1",
+                params![cmd.source_thread_id, source.to_string()],
+            )?;
+            events.push(event(&uuid::Uuid::new_v4().to_string(), cmd.source_thread_id, "thread.tags-updated", source));
+        }
+        events.push(event(event_ids[1], cmd.target_thread_id, "context-transfer.created", transfer.clone()));
         let stored=event_store::append(tx,&events)?;
         tx.execute("INSERT INTO orchestration_v2_projection_threads (thread_id,project_id,title,default_provider,provider_instance_id,runtime_mode,interaction_mode,active_provider_thread_id,created_at,updated_at,archived_at,deleted_at,payload_json) VALUES (?1,?2,?3,?4,?4,?5,?6,NULL,?7,?7,NULL,NULL,?8)",params![cmd.target_thread_id,target["projectId"].as_str(),target["title"].as_str(),target["providerInstanceId"].as_str(),target["runtimeMode"].as_str(),target["interactionMode"].as_str(),now,target.to_string()])?;
         tx.execute("INSERT INTO orchestration_v2_projection_context_transfers(context_transfer_id,source_thread_id,target_thread_id,target_run_id,type,status,source_provider,source_provider_instance_id,updated_at,payload_json) VALUES(?1,?2,?3,NULL,'fork','pending',?4,?4,?5,?6)",params![transfer_id,cmd.source_thread_id,cmd.target_thread_id,source_provider,now,transfer.to_string()])?;

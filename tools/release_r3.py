@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from tools.build_identity import ROOT, git, sha256_file
+from tools.build_identity import ROOT, git, sha256_file, verify_release_inputs
 
 VERSION = ROOT / "R3_VERSION"
 
@@ -43,6 +43,7 @@ def clean_commit() -> str:
 
 
 def build(args, version: str, commit: str) -> None:
+    verify_release_inputs()
     archive = args.python_archive.resolve(strict=True)
     out = args.output.resolve()
     if out.is_relative_to(ROOT) and subprocess.run(
@@ -59,10 +60,17 @@ def build(args, version: str, commit: str) -> None:
     for key in ("CFBundleShortVersionString", "CFBundleVersion"):
         if info.get(key) != version:
             raise ValueError(f"{key} does not match R3_VERSION")
+    verify_release_inputs()
     if clean_commit() != commit:
         raise ValueError("Release checkout changed during build")
     run(sys.executable, "tools/sign_r3_candidate.py", "--input", str(app),
         "--output", str(signed), "--identity", args.identity)
+    resources = signed / "Contents/Resources"
+    identity = json.loads((resources / "build-identity.json").read_text())
+    signed_version = subprocess.check_output([str(resources / "r3-server/t3code"), "--version"],
+                                             text=True, timeout=10).strip()
+    if not signed_version or signed_version != identity.get("rustServerVersion"):
+        raise ValueError("Signed Rust server does not match the recorded build version")
     run(sys.executable, "tools/make_r3_dmg.py", "--app", str(signed),
         "--output", str(dmg), "--identity", args.identity)
     result = subprocess.check_output(

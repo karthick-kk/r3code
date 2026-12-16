@@ -1,3 +1,4 @@
+import { withTerminalFind } from "./terminalFindPage";
 import documentAsset from "./terminalDocument.svg";
 
 let cached: Promise<string> | undefined;
@@ -20,7 +21,7 @@ export function loadTerminalDocument(): Promise<string> {
       const binary = atob(asset.slice(start + "<metadata>".length, end));
       const bytes = new Uint8Array(binary.length);
       for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index);
-      return new TextDecoder().decode(bytes);
+      return withTerminalFind(new TextDecoder().decode(bytes));
     }).catch((error: unknown) => {
       cached = undefined;
       throw error;

@@ -1,0 +1,233 @@
+SPDX-License-Identifier: Apache-2.0
+
+NSH: Add macOS fs/promises.readFileRange for bounded reads of large or growing files.
+Apply after production-nsh-v0.4.0.patch.
+
+diff --git a/crates/nsh-core/src/runtime/fs.rs b/crates/nsh-core/src/runtime/fs.rs
+index 93c789d09a48702ab376d69270bd2dca60f1aa6d..27b28ea8d96e377dd0e3b3e54ec578f8164b31ea 100644
+--- a/crates/nsh-core/src/runtime/fs.rs
++++ b/crates/nsh-core/src/runtime/fs.rs
+@@ -72,6 +72,44 @@ impl Fs {
+         }))
+     }
+
++    /// Reads up to `length` bytes (1 to 1 MiB) from a regular file on macOS.
++    /// The byte offset must be a nonnegative safe integer. Returns fewer
++    /// bytes at EOF, or an empty Uint8Array at or beyond the end.
++    #[cfg(target_os = "macos")]
++    pub(crate) fn read_file_range(
++        path: String,
++        offset: f64,
++        length: f64,
++        sys: System,
++    ) -> Result<Later<Holding<Vec<u8>>>, JsError> {
++        const MAX_LENGTH: usize = 1024 * 1024;
++        let grant = grant(&sys, &path, false)?;
++        if offset.fract() != 0.0 || !(0.0..=9_007_199_254_740_991.0).contains(&offset) {
++            return Err(JsError::Range(
++                "fs.readFileRange offset must be a nonnegative safe integer".into(),
++            )
++            .with_code("ERR_OUT_OF_RANGE"));
++        }
++        if length.fract() != 0.0 || !(1.0..=MAX_LENGTH as f64).contains(&length) {
++            return Err(JsError::Range(format!(
++                "fs.readFileRange length must be an integer from 1 to {MAX_LENGTH}"
++            ))
++            .with_code("ERR_OUT_OF_RANGE"));
++        }
++        let length = length as usize;
++        let held = sys
++            .quotas
++            .reserve(IN_FLIGHT, length, MAX_IN_FLIGHT)
++            .ok_or_else(|| exceeded(grant.name()))?;
++        start(&sys, async move {
++            let value = blocking(move || grant.read_range(offset as u64, length)).await?;
++            Ok(Holding {
++                value,
++                _held: vec![held],
++            })
++        })
++    }
++
+     /// Writes UTF-8 or Uint8Array bytes, replacing an existing regular
+     /// file; at most 8 MiB.
+     pub(crate) fn write_file(
+@@ -867,6 +905,37 @@ impl Grant {
+         .with("path", self.path.as_str())
+     }
+
++    fn open_read(&self) -> Result<cap_std::fs::File, JsError> {
++        let result = self
++            .open()
++            .and_then(|(dir, relative)| confined::open_file(&dir, relative, false));
++        #[cfg(target_os = "macos")]
++        let result = result.or_else(|error| {
++            if error.kind() != std::io::ErrorKind::PermissionDenied {
++                return Err(error);
++            }
++            let Some(path) = self.whole_filesystem_read_path() else {
++                return Err(error);
++            };
++            confined::open_ambient_read(&path)
++        });
++        result.map_err(|e| self.error("read", "open", e))
++    }
++
++    #[cfg(target_os = "macos")]
++    fn read_range(&self, offset: u64, length: usize) -> Result<Vec<u8>, JsError> {
++        use std::io::{Read, Seek, SeekFrom};
++
++        let mut file = self.open_read()?;
++        file.seek(SeekFrom::Start(offset))
++            .map_err(|e| self.error("read", "lseek", e))?;
++        let mut bytes = Vec::with_capacity(length);
++        file.take(length as u64)
++            .read_to_end(&mut bytes)
++            .map_err(|e| self.error("read", "read", e))?;
++        Ok(bytes)
++    }
++
+     async fn read(self, quotas: &Quotas, text: bool) -> Result<Holding<FileData>, JsError> {
+         let name = self.name.clone();
+         let too_big = move |len: usize| {
+@@ -876,17 +945,7 @@ impl Grant {
+             .with_code("ERR_FS_FILE_TOO_LARGE")
+         };
+         let (grant, file, size) = blocking(move || {
+-            let result = self
+-                .open()
+-                .and_then(|(dir, relative)| confined::open_file(&dir, relative, false));
+-            #[cfg(target_os = "macos")]
+-            let result = result.or_else(|error| {
+-                if error.kind() != std::io::ErrorKind::PermissionDenied { return Err(error); }
+-                let Some(path) = self.whole_filesystem_read_path() else { return Err(error); };
+-                confined::open_ambient_read(&path)
+-            });
+-            let file = result
+-                .map_err(|e| self.error("read", "open", e))?;
++            let file = self.open_read()?;
+             let size = file
+                 .metadata()
+                 .map_err(|e| self.error("read", "fstat", e))?
+@@ -1533,6 +1592,27 @@ mod tests {
+         assert!(super::inside(Path::new("c:\\DATA\\App\\x"), root).is_some());
+     }
+
++    #[cfg(target_os = "macos")]
++    #[test]
++    fn range_reads_share_the_pending_and_byte_budgets() {
++        use super::{Fs, IN_FLIGHT, MAX_IN_FLIGHT, MAX_PENDING, PENDING, System, codes};
++
++        let mut sys = System::default().with_os(crate::platform::Os::MacOs);
++        std::sync::Arc::make_mut(&mut sys.access).declared.fs.read =
++            vec![env!("CARGO_MANIFEST_DIR").into()];
++        let read = || Fs::read_file_range("Cargo.toml".into(), 0.0, 5.0, sys.clone());
++        let task = read().unwrap();
++        assert_eq!(sys.quotas.held(PENDING), 1);
++        assert_eq!(sys.quotas.held(IN_FLIGHT), 5);
++        drop(task);
++        for (kind, max) in [(PENDING, MAX_PENDING), (IN_FLIGHT, MAX_IN_FLIGHT)] {
++            let _full = sys.quotas.reserve(kind, max, max).unwrap();
++            assert_eq!(read().unwrap_err().code(), Some(codes::QUOTA_EXCEEDED));
++        }
++        assert_eq!(sys.quotas.held(PENDING), 0);
++        assert_eq!(sys.quotas.held(IN_FLIGHT), 0);
++    }
++
+     #[test]
+     fn virtual_reads_hold_budget_and_preserve_host_error_fields() {
+         use std::{future::Future, pin::Pin, sync::Arc};
+@@ -1673,6 +1753,8 @@ mod tests {
+         let d = declarations(&registry, &[]);
+         for line in [
+             "export declare function readFile(path: string): Promise<Uint8Array>;",
++            #[cfg(target_os = "macos")]
++            "  readFileRange(path: string, offset: number, length: number): Promise<Uint8Array>;",
+             r#"export declare function readFile(path: string, encoding: "utf8" | { encoding: "utf8" }): Promise<string>;"#,
+             "export declare function writeFile(path: string, data: string | Uint8Array): Promise<void>;",
+             "export declare function readdir(path: string, options: { withFileTypes: true }): Promise<Dirent[]>;",
+diff --git a/crates/nsh-engine/tests/engine/fs.rs b/crates/nsh-engine/tests/engine/fs.rs
+index 210a9addf50f4e952055b9fb86eb2e3065dbe19a..901c3462c4f3eab938ec1aa8e150d9ab7494bc65 100644
+--- a/crates/nsh-engine/tests/engine/fs.rs
++++ b/crates/nsh-engine/tests/engine/fs.rs
+@@ -414,6 +414,47 @@ import fs from "fs/promises";
+     let _ = std::fs::remove_dir_all(root);
+ }
+
++#[cfg(target_os = "macos")]
++#[test]
++fn read_file_range_is_bounded_and_confined_even_for_large_files() {
++    use std::os::unix::fs::FileExt;
++
++    let (root, app) = data_dir("ranges");
++    let file = std::fs::File::create(app.join("large")).unwrap();
++    file.write_all_at(&[0, 255, 128], 64 * 1024 * 1024).unwrap();
++    std::fs::write(root.join("outside"), "private").unwrap();
++    symlink("../outside", app.join("escape")).unwrap();
++    let (_engine, rx) = start(
++        r#"
++import fs from "fs/promises";
++(async () => {
++  const code = (p) => p.then(() => "allowed", e => e.code);
++  const read = (offset, length) => fs.readFileRange("large", offset, length);
++  const end = 64 * 1024 * 1024;
++  if (await code(fs.readFile("large")) !== "ERR_FS_FILE_TOO_LARGE") throw Error("whole file");
++  if ((await read(0, 1)).join() !== "0") throw Error("offset zero");
++  const tail = await read(end + 1, 1024 * 1024);
++  if (!(tail instanceof Uint8Array) || tail.join() !== "255,128") throw Error("tail");
++  if ((await read(end + 1, 1)).join() !== "255") throw Error("length");
++  if ((await read(end + 3, 1)).length || (await read(Number.MAX_SAFE_INTEGER, 1)).length) throw Error("EOF");
++  for (const [offset, length] of [[-1, 1], [0.5, 1], [2 ** 53, 1], [NaN, 1], [0, 0],
++                                  [0, 1.5], [0, 1048577], [0, Infinity]]) {
++    if (await code(read(offset, length)) !== "ERR_OUT_OF_RANGE") throw Error(`range ${offset} ${length}`);
++  }
++  if (await code(fs.readFileRange(".", 0, 1)) !== "EISDIR") throw Error("directory");
++  if (await code(fs.readFileRange("../outside", 0, 1)) !== "ERR_ACCESS_DENIED") throw Error("grant");
++  if (await code(fs.readFileRange("escape", 0, 1)) === "allowed") throw Error("symlink");
++  report("ok");
++})().catch((e) => report(String(e)));
++"#,
++        r#"{"fs":{"read":["${dataDir}"]}}"#,
++        Some(root.clone()),
++        Default::default(),
++    );
++    assert_eq!(shown(&rx, "done"), "done ok");
++    let _ = std::fs::remove_dir_all(root);
++}
++
+ #[test]
+ fn data_in_flight_is_bounded_per_vm() {
+     let (root, app) = data_dir("in-flight");
+diff --git a/tests/compat/cases/macos/mod-standard-files.tsx b/tests/compat/cases/macos/mod-standard-files.tsx
+index 29028d8c04aa3f11ef1398f1eb5125a4e41a39fa..406426d0e70ea121fc184c615718331c4ecfa50e 100644
+--- a/tests/compat/cases/macos/mod-standard-files.tsx
++++ b/tests/compat/cases/macos/mod-standard-files.tsx
+@@ -40,6 +40,8 @@ async function main() {
+   show(`Read: ${await readFile(`${root}/notes/a.txt`, "utf8")}`);
+   const bytes = await fs.readFile(`${root}/notes/a.txt`);
+   show(`Bytes: ${bytes instanceof Uint8Array} ${bytes.length}`);
++  const tail = await fs.readFileRange(`${root}/notes/a.txt`, 9, 4);
++  show(`Range: ${tail instanceof Uint8Array} ${tail.join(",")}`);
+   const info = await stat(`${root}/notes/a.txt`);
+   show(`Stat: file ${info.isFile()} dir ${info.isDirectory()} size ${info.size}`);
+   const own = await lstat(`${root}/notes`);
+diff --git a/tests/compat/cases/macos/script.txt b/tests/compat/cases/macos/script.txt
+index 70ad32f10da6107e7ee59c6ee6da2ab16fc7c432..a55f57b03bd77fd9b23e9108a5a8faeac633c269 100644
+--- a/tests/compat/cases/macos/script.txt
++++ b/tests/compat/cases/macos/script.txt
+@@ -51,6 +51,7 @@ expect Data dir: true
+ expect Made: true
+ expect Read: hello files
+ expect Bytes: true 11
++expect Range: true 101,115
+ expect Stat: file true dir false size 11
+ expect Lstat: dir true link false
+ expect Listed: a.txt,drafts
+@@ -66,6 +67,7 @@ expect Socket: ERR_ACCESS_DENIED network
+ expect Process: ERR_ACCESS_DENIED process
+ covers [fs/promises] default
+ covers [fs/promises] readFile
++covers [fs/promises] readFileRange
+ covers [fs/promises] writeFile
+ covers [fs/promises] readdir
+ covers [fs/promises] exists

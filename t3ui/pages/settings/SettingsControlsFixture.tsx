@@ -29,6 +29,7 @@ function settle() {
 mount(() => (
   <View class="flex-1">
     <View accessibilityLabel="Connect fixture" onPress={() => { connected.set(true); resetServerConfig(); observeServerConfigEvent({ type: "snapshot", config: { settings, environment: { capabilities: { fastWorktreeCheckout: true } } } }); }}><Text>Connect fixture</Text></View>
+    <View accessibilityLabel="Offer thread groups" onPress={() => observeServerConfigEvent({ type: "snapshot", config: { settings, environment: { capabilities: { threadGroups: true } } } })}><Text>Offer groups</Text></View>
     <View accessibilityLabel="Fail writes" onPress={() => failing.set(true)}><Text>Fail writes</Text></View>
     <View accessibilityLabel="Accept change" onPress={() => { settings = { ...settings, fastWorktreeCheckout: true }; settle(); }}><Text>Accept change</Text></View>
     <View accessibilityLabel="Settle requests" onPress={settle}><Text>Settle requests</Text></View>

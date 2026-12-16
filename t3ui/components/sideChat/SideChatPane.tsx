@@ -57,7 +57,10 @@ export function SideChatPane(props: { threadId: string; onClose?: () => void }) 
   const failure = signal("");
   const preview = signal<MessageAttachment | null>(null);
   const mergeRun = computed(() => latestMergeBackRun(scope.runs()));
-  const canAddToChat = () => child() !== undefined && (child()!.lastMessageAt !== null || scope.messages().some((message) => message.role === "user"));
+  const canAddToChat = computed(() => {
+    const current = child();
+    return current !== undefined && (current.latestUserMessageAt != null || scope.messages().some((message) => message.role === "user"));
+  });
   function addToChat() {
     if (!canAddToChat() || parentId === null) return;
     const environmentId = serverEnvironmentIdOf(child()?.environmentId ?? parent()?.environmentId ?? "primary", { environment: serverEnvironment() }) ?? "primary";

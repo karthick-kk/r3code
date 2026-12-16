@@ -6,6 +6,8 @@ export const PAGE_MARKERS = [
   // Page to app: the menus, the selection actions, the links and the mapped keys' failure copy.
   '"contextmenu"', '"selection-action"', '"link-check"', '"open-path"', '"open-link"', "forceBrowser",
   "Failed to move cursor", "Failed to delete terminal input", "Failed to clear terminal",
+  // Find is installed at the live surface's ready send, with a separate row-preserving formatter.
+  'id="terminal-find"', 'function installTerminalFind(', 'rows:c.rows,find:true', 'findRows(){', 'selectionText(){',
   // App to page: menu actions, paste, the link answers, the shared grid and the palette.
   '"menu-action"', '"add-to-chat-request"', '"add-to-chat-selection"', '"link-checked"', '"grid"', "selectionBackground",
 ];

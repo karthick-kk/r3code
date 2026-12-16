@@ -2783,16 +2783,18 @@ mod tests {
     #[test]
     fn antigravity_refuses_runtimes_that_only_serve_allowlisted_editors() {
         let refused = antigravity_runtime_refusal("agy_acp_server_1.5.0", None).unwrap();
-        assert!(refused.contains("only serves allowlisted editors"), "{refused}");
-        assert!(refused.contains("1.5.1"));
+        // The bundled policy now covers 1.5.0, taking precedence over the legacy guard.
+        assert!(refused.contains("does not work"), "{refused}");
+        assert!(refused.contains(">=1.5.22 <2"));
         assert!(antigravity_runtime_refusal("1.5.1", None).is_none());
         assert!(antigravity_runtime_refusal("v1.5.12-beta", None).is_none());
         assert!(antigravity_runtime_refusal("unknown", None).is_none());
         // A manifest-broken version keeps the manifest's message.
         assert!(antigravity_runtime_refusal("1.4.5", None).unwrap().contains("does not work"));
+        let release: Value = serde_json::from_str(include_str!("../../../t3-release.json")).unwrap();
         assert_eq!(
             antigravity_client_info(),
-            json!({"name":"t3-code","title":"T3 Code","version":"0.1.13"})
+            json!({"name":"t3-code","title":"T3 Code","version":release["version"]})
         );
     }
 

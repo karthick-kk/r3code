@@ -13,7 +13,8 @@ import type { BannerItem } from "./bannerTypes";
 const raw = signal<unknown>(null);
 const status = signal({ ...providerStatus, status: "error", authStatus: "unauthenticated", canAuthenticate: true });
 const error = signal<string | undefined>(JSON.stringify({ error: { message: "Overloaded, retry later." } }));
-const thread = (): Thread => ({ id: "thread-1", projectId: "p", title: "t", status: "idle", pinned: false, updatedAt: 0, error: error(), banner: threadBannerFromShell(shellThread({ lastErrorClass: "provider_error" })) });
+const runId = signal("run-1");
+const thread = (): Thread => ({ id: "thread-1", projectId: "p", title: "t", status: "idle", pinned: false, updatedAt: 0, error: error(), banner: threadBannerFromShell(shellThread({ lastErrorClass: "provider_error", latestRunId: runId() })) });
 
 const noop = () => {};
 const log = signal<string[]>([]);
@@ -39,6 +40,7 @@ function Fixture() {
       <View class="mt-48"><ThreadNow slots={slots} /></View>
       <View class="mt-4"><ComposerBannerStack items={stackItems} /></View>
       <View accessibilityLabel="Fail a send" onPress={() => setThreadError("thread-1", "Failed to send message.")}><Text>fail</Text></View>
+      <View accessibilityLabel="Fail next run" onPress={() => runId.set("run-2")}><Text>retry</Text></View>
       <Text>{`local:${threadLocalError("thread-1") ?? "none"}`}</Text>
       <View testID="log">{log().map((entry) => <Text>{entry}</Text>)}</View>
     </View>

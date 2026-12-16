@@ -62,6 +62,7 @@ export function TerminalDrawer(props: {
 }) {
   const rpc = props.request ?? requestBackend;
   const failure = signal("");
+  const finding = signal<string | null>(null);
   const state = (): TerminalDrawerState => drawerStateFor(props.stateKey);
   const change = (next: (current: TerminalDrawerState) => TerminalDrawerState) => updateDrawer(props.stateKey, next);
   const group = () => activeGroup(state());
@@ -166,14 +167,14 @@ export function TerminalDrawer(props: {
             <Each of={group()?.terminalIds ?? []} key={(id) => `${props.threadId}:${id}`}>
               {(id) => (
                 <View class={`min-h-0 min-w-0 flex-1 ${id() !== (group()?.terminalIds[0] ?? "") ? (group()?.splitDirection === "vertical" ? "border-t" : "border-l") : ""} ${id() === state().activeTerminalId ? "border-border" : "border-border-70"}`}>
-                  <TerminalPane threadId={props.threadId} terminalId={id()} cwd={props.cwd} keyboardGroup={props.stateKey} shown={props.shown} active={id() === state().activeTerminalId} forwardTyping onFocus={() => { setTerminalFocus(true); change((current) => activateTerminal(current, id())); }} onFocusState={(focused) => { reportTerminalFocus({ kind: "drawer" }, focused); if (focused) { drawerTypingWanted.set(true); void releasePromptKeyboard(); } }} onChord={(chord) => runTerminalChord(chord, { kind: "drawer" })} onAddToChat={addTerminalSelectionToChat} onSessionExited={() => void closeEndedTerminal(props.stateKey, props.threadId, id(), rpc)} />
+                  <TerminalPane threadId={props.threadId} terminalId={id()} cwd={props.cwd} keyboardGroup={props.stateKey} shown={props.shown} active={id() === state().activeTerminalId} forwardTyping onFindOpen={(open) => finding.update((current) => open ? id() : current === id() ? null : current)} onFocus={() => { setTerminalFocus(true); change((current) => activateTerminal(current, id())); }} onFocusState={(focused) => { reportTerminalFocus({ kind: "drawer" }, focused); if (focused) { drawerTypingWanted.set(true); void releasePromptKeyboard(); } }} onChord={(chord) => runTerminalChord(chord, { kind: "drawer" })} onAddToChat={addTerminalSelectionToChat} onSessionExited={() => void closeEndedTerminal(props.stateKey, props.threadId, id(), rpc)} />
                 </View>
               )}
             </Each>
           </View>
           {/* ThreadTerminalDrawer.tsx: where web views sit under the app's surface the actions float over the terminal's
               corner (absolute right-2 top-2 z-20), as in the reference, and the prompt starts at the drawer's top. */}
-          {total() <= 1 && webViewsUnderSurface() ? (
+          {total() <= 1 && webViewsUnderSurface() && finding() !== state().activeTerminalId ? (
             <View class="absolute right-2 top-2 z-20 flex-row items-center overflow-hidden rounded-md border border-border bg-background" accessibilityLabel="Terminal actions" onLayout={(event) => props.onFrame?.("actions", { x: event.bounds.origin.x, y: event.bounds.origin.y, width: event.bounds.size.width, height: event.bounds.size.height })}>{actions(false)}</View>
           ) : null}
           {total() > 1 ? (

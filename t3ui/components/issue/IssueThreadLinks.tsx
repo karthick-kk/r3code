@@ -1,5 +1,5 @@
 // Threads linked to an issue and thread picker using accent-folded search (#39557, IssueThreadLinks.tsx).
-import { effect, signal, Text, untracked, View } from "nsh";
+import { effect, Scroll, signal, Text, untracked, View } from "nsh";
 import { Input } from "nsh/base";
 import { ORCHESTRATION_OPERATE_SCOPE, scopeAllows } from "../../backend/sessionScopes";
 import { requestBackend } from "../../store";
@@ -186,7 +186,7 @@ export function IssueThreadLinks(props: {
                     onChange={(event) => query.set(event.value)}
                     class="h-9 border-b border-border-60 bg-transparent px-3 text-sm text-foreground"
                   />
-                  <View class="max-h-80 flex-col overflow-y-auto p-1">
+                  <Scroll class="max-h-80" contentClass="p-1">
                     {candidates().length === 0 ? <Text class="px-3 py-6 text-center text-sm text-muted-foreground">No active threads found.</Text> : null}
                     <Each of={candidates()} key={(thread: IssuePickerThread) => thread.id}>
                       {(thread) => {
@@ -213,7 +213,7 @@ export function IssueThreadLinks(props: {
                         );
                       }}
                     </Each>
-                  </View>
+                  </Scroll>
                 </View>
               </Popup>
             ) : null}

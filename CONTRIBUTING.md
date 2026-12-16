@@ -32,4 +32,4 @@ Material derived from T3 Code in content or format is **not** relicensed. Copied
 
 Do not add internal analysis material — parity gap lists, port strategy, reverse-engineering notes, release-tracking runbooks or server rebuild specifications. Keep that material outside the published repository.
 
-A provenance audit of existing files and the Apache-2.0 workspace declaration remains open. [LICENSING.md](LICENSING.md) records the current boundaries and limitations; ask before changing the licensing of material whose ownership is unclear.
+A provenance audit of older contributions remains open. [LICENSING.md](LICENSING.md) records the current boundaries and limitations; ask before changing the licensing of material whose ownership is unclear.

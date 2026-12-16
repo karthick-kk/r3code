@@ -18,7 +18,9 @@ test("a message typed in the side composer goes to the child thread; the parent'
 
 test("Add to chat attaches the child's context to the parent composer; closing releases the subscription", async () => {
   const app = await open("./SideChatFixture.tsx", { width: 1200, height: 800, platform: "macos" });
+  expect(app.enabled("label:Add to chat")).toBe(false);
   await app.press("label:Child reply finished");
+  expect(app.enabled("label:Add to chat")).toBe(true);
   await app.press("label:Add to chat");
   await app.waitUntil(() => line(app, "attached") === JSON.stringify([["thread", "Side question"]]));
   await app.press("label:Close side chat");

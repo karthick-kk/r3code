@@ -5,6 +5,7 @@
 // download and the button is left out.
 import { Clipboard, computed, effect, List, signal, Text, View } from "nsh";
 import type { ListRef } from "nsh";
+import { createFileSelection, FileSelectionToolbar, SelectableLine } from "./FileSelection";
 import { FileGrid } from "./FileGrid";
 import { FileSurfaceAction, FileSurfaceFailure, FileSurfaceLoading, FILE_SURFACE_SUBHEADER_CLASS } from "./fileSurfaceChrome";
 import { formatByteLength } from "./filesLogic";
@@ -24,6 +25,7 @@ type ReadBytes = (cwd: string, relativePath: string, maxBytes: number) => Promis
 export function LargeTextView(props: { cwd: string; relativePath: string; delimiter: "," | "\t" | null; line?: number | undefined; wrap: () => boolean; readBytes?: ReadBytes }) {
   const read = props.readBytes ?? readWorkspaceBytes;
   const text = signal<LargeText | null>(null);
+  const selection = createFileSelection(props, () => props.delimiter === null ? text() : null);
   const error = signal("");
   const copied = signal(false);
   const list = signal<ListRef | null>(null);
@@ -80,13 +82,16 @@ export function LargeTextView(props: { cwd: string; relativePath: string; delimi
           {text()!.count > 0 && props.delimiter === null ? (
             <List ref={(node) => list.set(node)} each={indices()} keyExtractor={(index) => String(index)} class="min-h-0 flex-1" contentClass="pb-4" estimatedItemSize={20} testID="Large file lines">
               {(index) => (
-                <View testID={reveal() === index() ? "Revealed line" : undefined} class={`min-h-5 flex-row ${reveal() === index() ? "bg-muted-40" : ""}`}>
-                  <Text style={{ width: gutter(), ...filesText() }} class="shrink-0 pr-3 text-right font-mono text-xs text-muted-foreground">{String(index() + 1)}</Text>
-                  <Text style={filesText()} class={`min-w-0 flex-1 font-mono text-xs text-foreground ${props.wrap() ? "" : "truncate"}`}>{text()!.record(index()) || " "}</Text>
+                <View testID={reveal() === index() ? "Revealed line" : undefined} class={`min-h-5 flex-row ${selection.contains(index() + 1) ? "bg-accent" : reveal() === index() ? "bg-muted-40" : ""}`}>
+                  <SelectableLine selection={selection} line={index() + 1}>
+                    <Text style={{ width: gutter(), ...filesText() }} class="shrink-0 pr-3 text-right font-mono text-xs text-muted-foreground">{String(index() + 1)}</Text>
+                    <Text style={filesText()} class={`min-w-0 flex-1 font-mono text-xs text-foreground ${props.wrap() ? "" : "truncate"}`}>{text()!.record(index()) || " "}</Text>
+                  </SelectableLine>
                 </View>
               )}
             </List>
           ) : null}
+          {selection.current() ? <FileSelectionToolbar selection={selection} /> : null}
         </View>
       ) : null}
     </View>

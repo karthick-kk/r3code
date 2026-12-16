@@ -96,7 +96,7 @@ pub fn normalize(context: &Value) -> Result<Value, String> {
                     && bounded("styles", 8000)
             }
             "review-comment" => {
-                trimmed("sectionId", 255)
+                trimmed("sectionId", 4096)
                     && trimmed("filePath", 2048)
                     && bounded("sectionTitle", 2048)
                     && bounded("rangeLabel", 2048)
@@ -438,6 +438,32 @@ mod tests {
             Some(&normalized),
         );
         assert_eq!(text,"See [Mention: file; ref=a] and [Terminal: shell; ref=b].\n\n<t3_context version=\"1\">\n<context kind=\"mention\" id=\"a\">\npath: src/app.rs\n</context>\n<context kind=\"terminal\" id=\"b\">\nterminal: Shell\n2 | one\n3 | two\n</context>\n</t3_context>");
+    }
+    #[test]
+    fn long_review_sections_retain_file_excerpts_without_a_note() {
+        let path = format!("src/{}", "a".repeat(2044));
+        let mut record = json!({
+            "version": 1, "kind": "review-comment", "contextId": "quote", "label": "a.ts L2 to L3",
+            "sectionId": format!("file:{path}"), "sectionTitle": "File excerpt", "filePath": path,
+            "startIndex": 1, "endIndex": 2, "rangeLabel": "L2 to L3", "text": "",
+            "diff": "one\n  two", "fenceLanguage": "ts"
+        });
+        let decode = |r: &Value| normalize(&json!({"version": 1, "records": [r]})).unwrap();
+        let context = decode(&record);
+        assert_eq!(context["records"][0], record);
+        let text = project(
+            "Check [a.ts L2 to L3](t3-context://v1/review-comment/quote)",
+            Some(&context),
+        );
+        assert!(text.contains(&format!(
+            "file: {path}\nrange: L2 to L3 (1-2)\nsection: File excerpt\nts:\n  one\n    two"
+        )));
+        assert!(!text.contains("\ncomment:"));
+
+        record["sectionId"] = json!("🚀".repeat(2048));
+        assert_eq!(decode(&record)["records"][0], record);
+        record["sectionId"] = json!(format!("x{}", "🚀".repeat(2048)));
+        assert_eq!(decode(&record)["records"], json!([]));
     }
     #[test]
     fn missing_and_unsafe_references_are_bounded() {

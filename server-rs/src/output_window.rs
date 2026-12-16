@@ -36,6 +36,7 @@ pub fn queued_size(event: &Value) -> usize {
     }
     let field = match event.get("type").and_then(Value::as_str) {
         Some("output") => Some("data"),
+        Some("cleared") => Some("pendingControlSequence"),
         Some("error") => Some("message"),
         Some("activity") => Some("label"),
         _ => None,
@@ -48,6 +49,7 @@ pub fn queued_size(event: &Value) -> usize {
             "threadId",
             "terminalId",
             "history",
+            "sessionGeneration",
             "cwd",
             "worktreePath",
             "label",
@@ -188,6 +190,8 @@ mod tests {
         assert_eq!(chunk_size(&[event]), 128 + 128 + 7);
         let snapshot = json!({"type":"snapshot","snapshot":{"threadId":"a","terminalId":"b","history":"cc","cwd":"/","worktreePath":null,"label":"z"}});
         assert_eq!(queued_size(&snapshot), 128 + 6);
+        assert_eq!(queued_size(&json!({"type":"cleared","pendingControlSequence":"\u{1b}["})), 130);
+        assert_eq!(queued_size(&json!({"type":"snapshot","snapshot":{"sessionGeneration":"ab"}})), 130);
         let mut w = OutputWindows::new();
         w.open("a", id("1"), "terminal.attach", &connected());
         assert!(!w.sent_chunk(

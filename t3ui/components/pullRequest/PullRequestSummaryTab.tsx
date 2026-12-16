@@ -134,7 +134,7 @@ function CommentCard(props: { comment: DetailComment; detail: PullRequestDetailD
   const hover = createHover();
   return (
     <View class="min-w-0 flex-col rounded-lg border border-border-60 bg-background" accessibilityLabel={`Comment by ${comment().author?.login ?? "ghost"}`} {...hover.bind}>
-      <View role="heading" class="flex-row flex-wrap items-center gap-2 rounded-t-lg px-3 py-2.5" style={{ backgroundColor: tokenAlpha("muted", 0.25) }}>
+      <View role="header" accessibilityLevel={2} class="flex-row flex-wrap items-center gap-2 rounded-t-lg px-3 py-2.5" style={{ backgroundColor: tokenAlpha("muted", 0.25) }}>
         <PullRequestActorLabel actor={comment().author} />
         {outcome() ? <Text class="text-xs text-muted-foreground">{REVIEW_OUTCOME_LABEL[outcome()!]}</Text> : null}
         <Text class="text-xs text-muted-foreground">{relativeTime(comment().createdAt, props.now())}</Text>

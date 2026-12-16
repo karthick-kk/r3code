@@ -1,7 +1,8 @@
 // Issues utility page (IssuesPage.tsx): multi-environment issue browsing grouped by tracker,
 // filter toolbar + saved views + search + sort, failed-only retry (#39536), and resizable right detail pane
 // holding the selected issue or a linked pull request.
-import { cleanup, computed, effect, openUrl, Overlay, Scroll, signal, Storage, Text, untracked, View } from "nsh";
+import { cleanup, computed, effect, openUrl, Scroll, signal, Storage, Text, untracked, View, windowSize } from "nsh";
+import { parseScopedKey, scopedKey } from "../environments/connectionManager";
 import {
   allProjects, allThreads, backendStatus, closeUtility, openSettings, openThreadById, requestBackend, sidebarOpen, toggleSidebar,
 } from "../store";
@@ -12,7 +13,9 @@ import { pullRequestsSupported } from "../components/pullRequest/pullRequestsSup
 import { PullRequestsUnavailableState } from "../components/pullRequest/PullRequestsUnavailableState";
 import { PRIcon } from "../components/pullRequest/PRIcon";
 import { PRIMARY_ROUTING_ENVIRONMENT } from "../components/pullRequest/pullRequestRoutingInstall";
-import { clampPanelWidth } from "../components/rightPanel/panelLogic";
+import { parsePullRequestLink } from "../components/pullRequest/pullRequestLinkPreview.logic";
+import { createLiveResize } from "../components/rightPanel/liveResize";
+import { pullRequestPanelWidth } from "../components/rightPanel/panelLogic";
 import { environmentIssueKey, issueTrackerPresentation, type EnvironmentIssueEntry, type IssueRef } from "../components/issue/issueLogic";
 import {
   DEFAULT_ISSUE_LIST_PREFERENCES,
@@ -25,12 +28,10 @@ import { activeIssueEnvironmentIds, createIssueListModel, environmentLabel, issu
 import { IssueListToolbar, type IssueFilterProject } from "../components/issue/IssueListFilterPickers";
 import { IssueRow, type IssueRowTarget } from "../components/issue/IssueRow";
 import { IssueDetailPanel } from "../components/issue/IssueDetailPanel";
-import { PULL_REQUEST_PANEL_WIDTH_KEY } from "../components/pullRequest/pullRequestPanelWidth";
+import { showToast } from "../components/toast";
 import type { PullRequestEntry } from "./utility-data";
 
-const LIST_DEFAULT_MIN = 360;
-const DETAIL_DEFAULT = 520;
-const DETAIL_MIN = 360;
+const ISSUE_PANEL_WIDTH_KEY = "t3code:issue-panel-width";
 
 export interface IssuesPageDeps {
   status: () => "connecting" | "connected" | "disconnected";
@@ -49,7 +50,10 @@ export interface IssuesPageDeps {
 export function Issues(props: { deps?: IssuesPageDeps } = {}) {
   const deps: IssuesPageDeps = props.deps ?? {
     status: () => (backendStatus() === "connected" ? "connected" : "disconnected"),
-    projects: () => allProjects().map((p) => ({ id: p.id, title: p.name, environmentId: PRIMARY_ROUTING_ENVIRONMENT })),
+    projects: () => allProjects().map((p) => {
+      const scoped = parseScopedKey(p.id);
+      return { id: scoped?.localId ?? p.id, title: p.name, environmentId: scoped?.environmentId ?? PRIMARY_ROUTING_ENVIRONMENT };
+    }),
     threads: () => allThreads().map((t) => ({ id: t.id, title: t.title, projectId: t.projectId, updatedAt: t.updatedAt })),
     projectName: (projectId) => allProjects().find((p) => p.id === projectId)?.name ?? "",
     onBack: closeUtility,
@@ -65,9 +69,18 @@ export function Issues(props: { deps?: IssuesPageDeps } = {}) {
   const selected = signal<(IssueRef & { host: string; url: string; environmentId: string }) | null>(null);
   const linkedPr = signal<PullRequestEntry | null>(null);
 
-  const pageWidth = signal(0);
-  const detailWidth = signal(DETAIL_DEFAULT);
-  const resizing = signal<false | { startX: number; startWidth: number }>(false);
+  const pageWidth = signal(windowSize().width);
+  const detailWidth = signal(Math.floor(windowSize().width / 2));
+  let widthChanged = false;
+  const clampDetailWidth = (width: number) => pullRequestPanelWidth(width, windowSize().width, pageWidth());
+  const resize = createLiveResize({
+    axis: "x", direction: -1, size: () => clampDetailWidth(detailWidth()), clamp: clampDetailWidth,
+    commit(width) {
+      widthChanged = true;
+      detailWidth.set(width);
+      void Storage.setItem(ISSUE_PANEL_WIDTH_KEY, JSON.stringify(width)).catch(() => {});
+    },
+  });
 
   const timer = setInterval(() => now.set(Date.now()), 60_000);
   cleanup(() => clearInterval(timer));
@@ -76,8 +89,8 @@ export function Issues(props: { deps?: IssuesPageDeps } = {}) {
     if (!prefsDirty && raw !== null) prefs.set(readIssueListPreferences(raw));
   }).catch(() => {});
 
-  void Storage.getItem(PULL_REQUEST_PANEL_WIDTH_KEY).then((raw) => {
-    if (!raw) return;
+  void Storage.getItem(ISSUE_PANEL_WIDTH_KEY).then((raw) => {
+    if (!raw || widthChanged) return;
     try {
       const parsed: unknown = JSON.parse(raw);
       if (typeof parsed === "number" && Number.isFinite(parsed)) detailWidth.set(parsed);
@@ -144,12 +157,11 @@ export function Issues(props: { deps?: IssuesPageDeps } = {}) {
     request: deps.request ?? requestBackend,
     entry: () => linkedPr(),
     isListed: () => false,
-    threadLinks: { supported: pullRequestsSupported },
+    threadLinks: { supported: pullRequestsSupported, toast: showToast },
   });
 
   const detailOpen = () => selected() !== null || linkedPr() !== null;
-  const maxDetailWidth = () => Math.max(DETAIL_MIN, (pageWidth() || 1200) - LIST_DEFAULT_MIN);
-  const effectiveDetailWidth = () => clampPanelWidth(detailWidth(), DETAIL_MIN, maxDetailWidth());
+  effect(() => { if (!detailOpen()) untracked(resize.cancel); });
 
   function selectIssueRow(entry: IssueRowTarget) {
     linkedPr.set(null);
@@ -184,24 +196,8 @@ export function Issues(props: { deps?: IssuesPageDeps } = {}) {
     <View
       class="min-w-0 flex-1 flex-row bg-background"
       accessibilityLabel="Issues page"
-      onLayout={(event) => pageWidth.set(event.bounds.width)}
+      onLayout={(event) => pageWidth.set(event.bounds.size.width)}
     >
-      {resizing() ? (
-        <Overlay
-          class="inset-0 z-50"
-          accessibilityLabel="Resizing issue detail pane"
-          onMouseMove={(event) => {
-            const drag = resizing();
-            if (!drag) return;
-            detailWidth.set(clampPanelWidth(drag.startWidth + (drag.startX - event.pagePosition.x), DETAIL_MIN, maxDetailWidth()));
-          }}
-          onMouseUp={() => {
-            resizing.set(false);
-            void Storage.setItem(PULL_REQUEST_PANEL_WIDTH_KEY, JSON.stringify(detailWidth())).catch(() => {});
-          }}
-        />
-      ) : null}
-
       <View class="min-w-0 flex-1 flex-col">
         <View class="shrink-0 flex-col gap-3 border-b border-border px-6 py-4">
           <View class="flex-row items-center justify-between gap-3">
@@ -359,12 +355,14 @@ export function Issues(props: { deps?: IssuesPageDeps } = {}) {
       </View>
 
       {detailOpen() ? (
-        <View style={{ width: effectiveDetailWidth() }} class="relative h-full shrink-0 flex-row">
+        <View style={{ width: resize.live() ?? clampDetailWidth(detailWidth()) }} class="relative h-full shrink-0 flex-row">
           <View
+            role="button"
             accessibilityLabel="Resize issue detail pane"
-            onMouseDown={(event) => resizing.set({ startX: event.pagePosition.x, startWidth: effectiveDetailWidth() })}
-            class="absolute inset-y-0 left-0 z-20 w-1.5 cursor-col-resize hover:bg-primary/40"
-          />
+            focusable={false}
+            class="absolute inset-y-0 left-0 z-20 w-1.5 hover:bg-accent-50"
+            {...resize.handle}
+          >{resize.overlay()}</View>
           {linkedPr() ? (
             <PullRequestDetailPanel
               entry={() => linkedPr()}
@@ -383,11 +381,14 @@ export function Issues(props: { deps?: IssuesPageDeps } = {}) {
               onOpenHost={deps.onOpenHost}
               threads={trackerThreadsProp}
               onOpenPullRequest={(pr) => {
-                const s = selected()!;
+                const s = selected();
+                if (!s) return;
+                const projectId = s.environmentId === PRIMARY_ROUTING_ENVIRONMENT ? s.projectId : scopedKey(s.environmentId, s.projectId);
                 linkedPr.set({
-                  host: s.host,
-                  provider: s.tracker === "gitlab" ? "gitlab" : "github",
-                  projectId: s.projectId,
+                  host: parsePullRequestLink(pr.url)?.host ?? s.host,
+                  provider: s.tracker === "gitlab" || pr.url.includes("/-/merge_requests/") ? "gitlab" : "github",
+                  projectId,
+                  projectTitle: deps.projectName(projectId),
                   repository: pr.repository,
                   number: pr.number,
                   title: pr.title,
@@ -402,13 +403,11 @@ export function Issues(props: { deps?: IssuesPageDeps } = {}) {
                   headBranch: "",
                   additions: 0,
                   deletions: 0,
-                  updatedAt: new Date().toISOString(),
-                  createdAt: new Date().toISOString(),
+                  updatedAt: "",
+                  createdAt: "",
                   labels: [],
-                  watching: false,
-                  involvement: "others",
-                  score: 0,
-                  readyToMerge: false,
+                  viewerReviewRequested: false,
+                  mergeability: "",
                 });
               }}
               onStateChanged={(nextState) => {

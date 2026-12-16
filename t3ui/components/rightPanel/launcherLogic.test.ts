@@ -1,11 +1,24 @@
 import { expect, test } from "nsh/test";
 import { launcherRows, rowForKey, stepHighlight, SURFACE_DISABLED_REASONS, type LauncherState } from "./launcherLogic";
 
-const all: LauncherState = { browser: true, terminal: true, files: true, diff: true, pullRequest: true, pullRequests: true, device: true, sideChatOffered: true, sideChatReason: null };
+const all: LauncherState = { browser: true, terminal: true, files: true, diff: true, pullRequest: true, pullRequests: true, device: true, subagents: true, sideChatOffered: true, sideChatReason: null };
 
 test("the rows follow the reference's order, with Side chat last", () => {
-  expect(launcherRows(all).map((row) => row.label)).toEqual(["Browser", "Terminal", "Files", "Diff", "Pull request", "Linked pull requests", "Device", "Side chat"]);
-  expect(launcherRows(all).map((row) => row.shortcut).join("")).toBe("BTFDPLMS");
+  expect(launcherRows(all).map((row) => row.label)).toEqual(["Browser", "Terminal", "Files", "Diff", "Pull request", "Linked pull requests", "Device", "Subagents", "Side chat"]);
+  expect(launcherRows(all).map((row) => row.shortcut).join("")).toBe("BTFDPLMAS");
+});
+
+test("Subagents is absent for drafts; only an available row handles A in the launcher or menu", () => {
+  for (const source of ["launcher", "menu"] as const) {
+    expect(launcherRows({ ...all, subagents: null }, source).some((row) => row.id === "subagents")).toBe(false);
+    const empty = launcherRows({ ...all, subagents: false }, source);
+    expect(empty.find((row) => row.id === "subagents")?.hint).toBe(source === "launcher" ? "No subagents in this thread yet." : "This thread has no subagents yet.");
+    expect(rowForKey(empty, "a")).toBeNull();
+    const rows = launcherRows(all, source);
+    expect(rowForKey(rows, "a")?.id).toBe("subagents");
+    expect(rowForKey(rows, "A")?.description).toBe("Watch and open subagents running for this thread.");
+    expect(rowForKey(rows, "a", { meta: true })).toBeNull();
+  }
 });
 
 test("Side chat exists only when the environment offers it", () => {

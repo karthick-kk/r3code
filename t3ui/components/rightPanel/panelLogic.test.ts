@@ -15,6 +15,14 @@ test("opening a surface adds the tab, activates it and shows the panel", () => {
   expect(openSurface(files, "diff").surfaces.length).toBe(2);
 });
 
+test("Subagents reactivates its one tab and restores no stale child data", () => {
+  const state = openSurface(openSurface(openSurface(initialPanelState, "subagents"), "files"), "subagents");
+  expect(state.activeId).toBe("subagents");
+  expect(state.surfaces.map(surfaceTitle)).toEqual(["Subagents", "Files"]);
+  expect(readPanelState({ ...state, surfaces: [{ kind: "subagents", id: "stale", threadId: "child" }, ...state.surfaces] })).toEqual(state);
+  expect(closeSurface(state, "subagents").activeId).toBe("files");
+});
+
 test("diff.toggle closes the showing diff, otherwise opens it", () => {
   const open = toggleSurface(initialPanelState, "diff");
   expect(open.open && open.activeId === "diff").toBe(true);

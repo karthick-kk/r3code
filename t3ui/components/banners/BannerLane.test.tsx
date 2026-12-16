@@ -49,6 +49,14 @@ test("a failed send raises the thread error ahead of the server's own, and dismi
   await expect(app.texts()).not.toContain("Failed to send message.");
 });
 
+test("dismissing a server error does not hide the same error from a later run", async () => {
+  const app = await open("./BannerLaneFixture.tsx", { width: 700, height: 700, platform: "macos" });
+  await app.press("label:Dismiss error");
+  expect(app.texts()).not.toContain("Overloaded, retry later.");
+  await app.press("label:Fail next run");
+  expect(app.texts()).toContain("Overloaded, retry later.");
+});
+
 test("in a narrow chat area (right panel open) the provider alert stays inside the lane and keeps its dismiss", async () => {
   const app = await open("./BannerLaneNarrowFixture.tsx", { width: 700, height: 500, platform: "macos" });
   await expect(app.shows("label:Dismiss Claude provider warning")).toBe(true);

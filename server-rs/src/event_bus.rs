@@ -84,6 +84,10 @@ fn hydrate_thread_shell(db: &Connection, payload_json: &str) -> rusqlite::Result
         rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
     })?;
     if let Some(o) = thread.as_object_mut() {
+        // Leaving a group records null in the projection, but shells omit empty membership.
+        if o.get("group").is_some_and(Value::is_null) {
+            o.remove("group");
+        }
         let defaults = json!({"latestRunId":null,"latestRunRequestedAt":null,"latestRunStartedAt":null,"latestRunCompletedAt":null,"latestRunStopRequested":false,"latestRunBackgroundWake":false,"activeRunId":null,"activityRunStartedAt":null,"activityRunStatus":null,"blockedOnThreadWait":false,"status":"idle","lastError":null,"lastErrorClass":null,"lastErrorCode":null,"usageLimitResetAt":null,"pendingRuntimeRequest":null,"pendingGuestMessageCount":0,"latestVisibleMessage":null,"latestUserMessageAt":null,"latestUserAuthoredMessageAt":null,"hasActionableProposedPlan":false,"pendingBackgroundTasks":[],"providerInstanceHistory":[],"goal":null,"itemCount":0,"visibleItemCount":0,"unsettledAt":null,"pinnedAt":null,"autoSettleDisabledAt":null,"pinOrderKey":null,"opens":null,"titleRegeneration":null,"lastTitleRegeneration":null,"limitRecovery":null});
         for (k, v) in defaults.as_object().unwrap() {
             o.entry(k.clone()).or_insert(v.clone());

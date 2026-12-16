@@ -41,6 +41,13 @@ impl RpcFailure {
 pub trait RpcApplication: Send + Sync + 'static {
     type Session: Clone + Send + Sync + 'static;
     fn descriptor(&self) -> Value;
+    /// Scope attachment capabilities to this socket, not the shared session or RPC headers.
+    fn with_upload_route(
+        self: Arc<Self>,
+        _route: crate::attachment_http::UploadRoute,
+    ) -> Arc<Self> {
+        self
+    }
     fn preview_stream(
         &self,
         _ws: WebSocketUpgrade,
@@ -347,6 +354,7 @@ fn rejection(error: HttpRejection) -> Response {
 async fn upgrade<A: RpcApplication>(
     State(app): State<Arc<A>>,
     Query(query): Query<HashMap<String, String>>,
+    route: crate::attachment_http::UploadRoute,
     headers: HeaderMap,
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response {
@@ -376,6 +384,7 @@ async fn upgrade<A: RpcApplication>(
         header_pairs,
         query.contains_key("frameParts"),
     );
+    let app = app.with_upload_route(route);
     ws.on_upgrade(move |socket| socket_loop(socket, app, connection))
         .into_response()
 }

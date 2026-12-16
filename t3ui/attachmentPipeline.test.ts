@@ -44,7 +44,8 @@ test("send blocks: waiting for the server, files refused, too large, interrupted
   expect(fileAttachmentCapabilityBlockReason({ ...base, maxFileBytes: 5, files })).toBe("'a.zip' exceeds the 5 bytes attachment limit.");
   expect(fileAttachmentCapabilityBlockReason({ ...base, files: [] })).toBeNull();
   expect(fileAttachmentStagingLimit({ known: false, supported: false, maxFileBytes: null })).toBe(50 * 1024 * 1024);
-  expect(fileAttachmentStagingLimit({ known: true, supported: true, maxFileBytes: 1 << 30 })).toBe(50 * 1024 * 1024);
+  expect(fileAttachmentStagingLimit({ known: true, supported: true, maxFileBytes: 1 << 30 })).toBe(1 << 30);
+  expect(fileAttachmentStagingLimit({ known: true, supported: true, maxFileBytes: 3 * 1024 ** 3 })).toBe(2 * 1024 ** 3);
   const extra = { ...base, files: [], questionWithoutAttachmentSupport: false, hasAttachments: true };
   expect(attachmentBlockReason({ ...extra, needsReattachCount: 1 })).toBe("Attach the interrupted file again or remove it");
   expect(attachmentBlockReason({ ...extra, needsReattachCount: 2 })).toBe("Attach the interrupted files again or remove them");

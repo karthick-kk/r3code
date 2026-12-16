@@ -2,12 +2,13 @@
 // "<label> is offline" with Reconnect (useSystemComposerBanners.tsx, held back by ENVIRONMENT_RECONNECT_WARNING_GRACE_MS), the
 // pairing gate's copy when the session is refused, and versionSkew.ts's mismatch. Pure: the coordinator and the tests share it.
 import type { BackendStatus } from "../../store";
+import { buildIdentity } from "../../buildIdentity";
 
 /** The web's EnvironmentConnectionPhase. */
 export type ConnectionPhase = "disconnected" | "connecting" | "reconnecting" | "connected" | "error";
 
-/** The version of the T3 Code server this client is built against (apps/web package version; third_party/t3code-server pins the same). */
-export const CLIENT_APP_VERSION = "0.1.8";
+/** Remote T3 updates target the official release, not the independent R3 desktop version. */
+export const CLIENT_APP_VERSION = buildIdentity.officialT3Version;
 
 /** ChatView.logic.ts: a reconnect shorter than this raises no warning. */
 export const ENVIRONMENT_RECONNECT_WARNING_GRACE_MS = 2_000;

@@ -52,10 +52,10 @@ test("a refused session asks to pair again instead of retrying", () => {
 });
 
 test("a server behind the client is a version mismatch, a newer one is not", () => {
-  expect(CLIENT_APP_VERSION).toBe("0.1.8");
-  expect(resolveVersionMismatch("0.1.8")).toBe(null);
+  expect(CLIENT_APP_VERSION).toBe("0.1.16");
+  expect(resolveVersionMismatch("0.1.16")).toBe(null);
   expect(resolveVersionMismatch("0.2.0")).toBe(null);
-  expect(resolveVersionMismatch("0.1.7")).toEqual({ clientVersion: "0.1.8", serverVersion: "0.1.7", hint: "Version mismatch. Try syncing the client and server to the same R3 Code version." });
+  expect(resolveVersionMismatch("0.1.15")).toEqual({ clientVersion: CLIENT_APP_VERSION, serverVersion: "0.1.15", hint: "Version mismatch. Try syncing the client and server to the same R3 Code version." });
   expect(resolveVersionMismatch("0.1.7", "0.1.8")?.serverVersion).toBe("0.1.7");
   expect(resolveVersionMismatch(undefined)).toBe(null);
   expect(resolveVersionMismatch("  ")).toBe(null);

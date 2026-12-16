@@ -75,19 +75,36 @@ export function createSnapshotGate() {
   };
 }
 
+// terminal.write's limit is in UTF-16 code units (T3 Code terminal contract, MIT).
+export const TERMINAL_WRITE_UNITS = 65_536;
+function splitsPair(text: string, at: number) {
+  return (text.codePointAt(at - 1) ?? 0) > 0xffff;
+}
+
+/** Keep both halves of a supplementary character in the next write. */
+export function terminalWriteChunk(input: string): string {
+  if (input.length <= TERMINAL_WRITE_UNITS) return input;
+  return input.slice(0, splitsPair(input, TERMINAL_WRITE_UNITS) ? TERMINAL_WRITE_UNITS - 1 : TERMINAL_WRITE_UNITS);
+}
+
 /** What the history snapshot plus the output since put on the canvas, so a page that loads again repaints it 1:1. */
 export function createScreenBuffer(limit = 8 * 1024 * 1024) {
   let text = "";
+  let intact = false;
   return {
     note(message: { type: "reset" | "output"; data: string }) {
+      if (message.type === "reset") intact = true;
       text = message.type === "reset" ? message.data : text + message.data;
       // Beyond the limit the oldest part goes, at a line start so no escape sequence is cut in half where possible.
       if (text.length > limit) {
-        const cut = text.indexOf("\n", text.length - limit);
-        text = text.slice(cut < 0 ? text.length - limit : cut + 1);
+        intact = false;
+        const start = text.length - limit;
+        const cut = text.indexOf("\n", start);
+        text = text.slice(cut < 0 ? start + (splitsPair(text, start) ? 1 : 0) : cut + 1);
       }
     },
     text: () => text,
-    clear() { text = ""; },
+    intact: () => intact,
+    clear() { text = ""; intact = false; },
   };
 }

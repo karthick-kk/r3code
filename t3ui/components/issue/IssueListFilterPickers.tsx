@@ -1,5 +1,5 @@
 // Issue list filters menu, sort menu, tracker host picker, and search input (IssueListFilterPickers.tsx).
-import { effect, signal, Text, View } from "nsh";
+import { effect, Scroll, signal, Text, View } from "nsh";
 import type { InputRef, ViewRef } from "nsh";
 import { Input } from "nsh/base";
 import { createAnchor, Popup } from "../composer/Popover";
@@ -347,7 +347,7 @@ export function IssueListToolbar(props: {
                 {!candidates().loading && !candidates().error && filteredLabels().length === 0 ? (
                   <Text class="px-2 py-2 text-xs text-muted-foreground">No matching labels.</Text>
                 ) : null}
-                <View class="max-h-56 flex-col overflow-y-auto">
+                <Scroll class="max-h-56">
                   {filteredLabels().map((label) => (
                     <OptionRow
                       label={label.name}
@@ -357,7 +357,7 @@ export function IssueListToolbar(props: {
                       onPress={() => toggleLabel(label.name)}
                     />
                   ))}
-                </View>
+                </Scroll>
               </View>
             ) : null}
             {sub() === "assignee" ? (
@@ -365,7 +365,7 @@ export function IssueListToolbar(props: {
                 <FilterSearch name="Filter assignees" placeholder="Search assignees..." value={subQuery} onChange={(v) => subQuery.set(v)} busy={() => candidates().loading} />
                 <OptionRow label="Anyone" name="Anyone" selected={!prefs().assignee} onPress={() => { props.onUpdatePreferences({ assignee: undefined }); close(); }} />
                 {candidates().error ? <Text class="px-2 py-2 text-xs text-destructive-foreground">{candidates().error!}</Text> : null}
-                <View class="max-h-56 flex-col overflow-y-auto">
+                <Scroll class="max-h-56">
                   {filteredAssignees().map((person) => (
                     <View
                       role="button"
@@ -379,7 +379,7 @@ export function IssueListToolbar(props: {
                       <View class="size-4 items-center justify-center">{prefs().assignee === person.login ? <PRIcon name="check" size={MENU_ITEM_ICON_SIZE} /> : null}</View>
                     </View>
                   ))}
-                </View>
+                </Scroll>
               </View>
             ) : null}
           </MenuPopup>

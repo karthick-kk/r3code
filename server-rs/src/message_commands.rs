@@ -1705,7 +1705,8 @@ fn dispatch_message_tx_inner(
         let normalized = normalized_turn_item(id, handoff_item);
         tx.execute("INSERT INTO orchestration_v2_projection_turn_items(turn_item_id,thread_id,run_id,node_id,provider_thread_id,ordinal,type,status,updated_at,payload_json) VALUES (?1,?2,?3,?4,?5,?6,'handoff','completed',?7,?8)",params![normalized["id"].as_str(),cmd.thread_id,run,node,pt,normalized["ordinal"].as_i64(),now,normalized.to_string()])?;
     }
-    tx.execute("INSERT INTO orchestration_v2_projection_messages(message_id,thread_id,run_id,node_id,role,streaming,created_at,updated_at,payload_json) VALUES (?1,?2,?3,?4,'user',0,?5,?5,?6) ON CONFLICT(message_id) DO UPDATE SET run_id=excluded.run_id,node_id=excluded.node_id,updated_at=excluded.updated_at,payload_json=excluded.payload_json",params![cmd.message_id,cmd.thread_id,run,node,now,message.to_string()])?;
+    let search_text = message["text"].as_str().and_then(crate::message_search_text::readable_search_text);
+    tx.execute("INSERT INTO orchestration_v2_projection_messages(message_id,thread_id,run_id,node_id,role,streaming,created_at,updated_at,payload_json,search_text) VALUES (?1,?2,?3,?4,'user',0,?5,?5,?6,?7) ON CONFLICT(message_id) DO UPDATE SET run_id=excluded.run_id,node_id=excluded.node_id,updated_at=excluded.updated_at,payload_json=excluded.payload_json,search_text=excluded.search_text",params![cmd.message_id,cmd.thread_id,run,node,now,message.to_string(),search_text])?;
     if !active || follow_up.is_some() {
         let normalized = normalized_turn_item(&item, &item_payload);
         let normalized_ordinal = normalized["ordinal"].as_i64().unwrap_or(turn_ordinal);
@@ -2229,7 +2230,8 @@ fn steer_message_tx_options(
         .map(|e| e.event.payload.clone())
         .unwrap_or_else(|| turn_item.clone());
     let normalized_ordinal = normalized_turn_item["ordinal"].as_i64().unwrap_or(ordinal);
-    tx.execute("INSERT INTO orchestration_v2_projection_messages(message_id,thread_id,run_id,node_id,role,streaming,created_at,updated_at,payload_json) VALUES (?1,?2,?3,?4,'user',0,?5,?5,?6)",params![cmd.message_id,cmd.thread_id,target,node,now,message.to_string()])?;
+    let search_text = message["text"].as_str().and_then(crate::message_search_text::readable_search_text);
+    tx.execute("INSERT INTO orchestration_v2_projection_messages(message_id,thread_id,run_id,node_id,role,streaming,created_at,updated_at,payload_json,search_text) VALUES (?1,?2,?3,?4,'user',0,?5,?5,?6,?7)",params![cmd.message_id,cmd.thread_id,target,node,now,message.to_string(),search_text])?;
     tx.execute("INSERT INTO orchestration_v2_projection_turn_items(turn_item_id,thread_id,run_id,node_id,provider_thread_id,provider_turn_id,ordinal,type,status,updated_at,payload_json) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'completed',?9,?10)",params![item,cmd.thread_id,target,node,pt,if restart {None} else {Some(turn.as_str())},normalized_ordinal,item_type,now,normalized_turn_item.to_string()])?;
     let effect = Effect {
         id: format!("effect:{}:provider-turn.steer:{}", cmd.command_id, turn),

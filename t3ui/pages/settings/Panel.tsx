@@ -26,7 +26,7 @@ import { AdvancedFold } from "./AdvancedFold";
 import { staticControlFor, staticDescriptionFor, staticResetFor } from "./StaticControls";
 import { clearSettingsWriteError, isServerConnected, readSetting, settingsWriteError, writeSetting } from "./settingsSync";
 import { SETTINGS_PANELS, type SettingsPanelRow, type SettingsPanelSection } from "../../settingsPanels";
-import { openSettings, settingsLanding } from "../../store";
+import { openSettings, settingsLanding, supportsThreadGroups } from "../../store";
 import { serverEnvironment } from "./settingsState";
 import { ConnectionSettings } from "./Connection";
 import { AccessSettings } from "./environments/AccessPanel";
@@ -49,7 +49,7 @@ import { serverManagedPolicy } from "./settingsState";
 import { showToast } from "../../components/toast";
 import { InheritanceMark } from "./InheritanceMark";
 import { ScopeNotice, ScopeSentence, scopeBlockMessage } from "./ScopeSentence";
-import { cleanupMode, clearOverrides, currentScope, isProjectScope, scopeEnvironments, readScoped, sourceOf, writeScoped, writeScopedPatch } from "./scopeState";
+import { cleanupMode, clearOverrides, currentScope, isProjectScope, scopeEnvironments, scopeSavedEnvironmentId, readScoped, sourceOf, writeScoped, writeScopedPatch } from "./scopeState";
 import { SETTINGS_DEVICE_ONLY_PATHS, isProjectScopedKey } from "./scopeCore";
 import { registerSettingsRow, rowTargetId, settingsTarget } from "./settingsSearchNav";
 import { SearchAnchor } from "./SearchAnchor";
@@ -355,7 +355,7 @@ function ScopedMark(props: { row: SettingsPanelRow; rowHovered?: () => boolean }
 }
 
 /** Rows the web draws only above a project scope (ProjectDefaultsSettings: `fallbackRow` is null for a project). */
-const ENVIRONMENT_WIDE_ROW_IDS = new Set(["fallback-model"]);
+const ENVIRONMENT_WIDE_ROW_IDS = new Set(["fallback-model", "thread-groups"]);
 /** Rows the web draws only while auto-settle after inactivity is on (`settings.sidebarAutoSettleAfterDays !== null`). */
 const AUTO_SETTLE_DEPENDENT_TITLES = new Set(["Days of inactivity before auto-settle", "Keep threads with a PR"]);
 
@@ -365,6 +365,7 @@ const LABS_DEPENDENT_TITLES = new Set(["Two-line folder rows", "Fast worktree ch
 function rowHidden(row: SettingsPanelRow): boolean {
   // Two-line folder rows nest under the boring sidebar switch; fast checkout shows only when the server honours it.
   if (row.title === "Two-line folder rows") return readSetting("boringSidebarEnabled", "client") !== true;
+  if (row.id === "thread-groups") return isProjectScope() || !isServerConnected() || !supportsThreadGroups(scopeSavedEnvironmentId());
   if (row.title === "Fast worktree checkout") {
     const capabilities = (serverEnvironment()?.capabilities ?? {}) as Record<string, unknown>;
     return isProjectScope() || !isServerConnected() || capabilities.fastWorktreeCheckout !== true;

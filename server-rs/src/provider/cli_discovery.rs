@@ -741,7 +741,7 @@ esac
         let provider = discover(Path::new("/"), "antigravity", &entry, None, None);
         assert_eq!(provider["installed"], true);
         assert_eq!(provider["compatibilityAdvisory"]["status"], "broken");
-        assert_eq!(provider["compatibilityAdvisory"]["recommendedRange"], ">=1.5.12 <2");
+        assert_eq!(provider["compatibilityAdvisory"]["recommendedRange"], ">=1.5.22 <2");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -790,9 +790,14 @@ fi
         std::fs::create_dir_all(&bin_dir).unwrap();
         let bin = fake_bin(&bin_dir, "fake-muse", "#!/bin/sh\necho muse 0.9.0\n");
         let entry = json!({"driver":"muse","config":{"binaryPath":bin}});
-        let provider = discover(Path::new("/"), "muse", &entry, None, None);
+        // Don't read the developer's real home or mutate HOME in a parallel test.
+        let mut provider = json!({});
+        probe_muse(&entry, home.to_str(), &mut provider);
         assert_eq!(provider["installed"], true);
         assert_eq!(provider["auth"]["status"], "authenticated");
+        std::fs::remove_file(home.join(".config/muse/auth.json")).unwrap();
+        probe_muse(&entry, home.to_str(), &mut provider);
+        assert_eq!(provider["auth"]["status"], "unauthenticated");
         std::fs::remove_dir_all(&home).ok();
     }
 

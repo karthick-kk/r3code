@@ -145,14 +145,10 @@ import { promptTokenContext } from "./composer/editor/promptContext";
 import { serializeComposerFileLink } from "./composer/editor/promptDocument";
 import { FreshSessionBanner } from "./composer/FreshSessionBanner";
 import { ComposerSpeechButton } from "./composer/ComposerSpeechButton";
-import { registerSharedDictation } from "./composer/sharedDictation";
+import { nativeDictationRecorder, registerSharedDictation } from "./composer/sharedDictation";
 import { makeDictation } from "./composer/dictation";
 import { showPrimaryActionStates } from "./composer/forcedRecording";
 import { PrimaryActionStates } from "./composer/PrimaryActionStates";
-import { canCaptureAudio, discardRecording, startCapture } from "../desktop/audioCapture";
-import { speechStreamingAvailable, speechStreamUrl, transcribeCloudSpeechPcm, transcribeSpeechPcm } from "../pages/settings/voice/voiceApi";
-import { followWav, openSpeechStream, SPEECH_STREAM_PATH, type SocketLike } from "./composer/liveSpeech";
-import { audioGrant, correctionCue, projectCustomWords, speechCustomWords, speechLanguage, voiceMicrophone } from "../pages/settings/voice/voiceState";
 import { LiveTranscription, VoiceInputPill } from "./composer/VoiceInputPill";
 import { startRealVoiceInput, voiceChoice } from "./speech/voiceSetup";
 import { VoiceInputSetup } from "./speech/VoiceInputSetup";
@@ -988,46 +984,10 @@ requestAnimationFrame(() => { if (composerOwner() !== (scoped ? openThread()?.id
     modelPickerOpen.set(true);
     setPermissionsOpen("footer", true);
   };
-  // Dictation (composer/dictation.ts): gated and shaped by the Voice settings, on the system recognizer.
+  // Snapshot the Voice settings for each recording, not when the editor mounts.
   const dictationDeps: Parameters<typeof makeDictation>[0] = {
     speech: Speech as never,
-    // The reference records and sends audio to the granted destination (the environment's model or its cloud provider).
-    recorder: {
-      available: () => canCaptureAudio() && audioGrant() !== null,
-      start: (options) => startCapture({ ...options, deviceId: voiceMicrophone() || null }),
-      discard: discardRecording,
-      transcribe: (pcm) => {
-        const bool = (field: string, fallback: boolean) => { const value = readSetting(field, "client"); return typeof value === "boolean" ? value : fallback; };
-        const options = {
-          speechLanguage: speechLanguage(), speechTranslateToEnglish: bool("speechTranslateToEnglish", false),
-          speechCustomWords: [...speechCustomWords(), ...projectCustomWords()], speechRemoveFillerWords: bool("speechRemoveFillerWords", true),
-          speechSilenceFiltering: bool("speechSilenceFiltering", true), ...(correctionCue() ? { speechCorrectionWord: correctionCue() } : {}),
-        };
-        const destination = audioGrant()?.destination;
-        if (destination?.kind === "cloud") return transcribeCloudSpeechPcm(destination.provider, pcm, options, destination.provider === "openrouter" ? destination.model : undefined);
-        return transcribeSpeechPcm(pcm, options);
-      },
-      // The environment's own model streams live text over /ws/voice when its status says so; cloud destinations do not.
-      follow: (path) => followWav(path),
-      live: async (onText, onError) => {
-        if (audioGrant()?.destination.kind !== "environment") return null;
-        if (!(await speechStreamingAvailable())) return null;
-        const bool = (field: string, fallback: boolean) => { const value = readSetting(field, "client"); return typeof value === "boolean" ? value : fallback; };
-        const url = await speechStreamUrl(SPEECH_STREAM_PATH);
-        const socket = new WebSocket(url);
-        socket.binaryType = "arraybuffer";
-        return openSpeechStream({
-          socket: socket as unknown as SocketLike,
-          options: {
-            speechLanguage: speechLanguage(), speechTranslateToEnglish: bool("speechTranslateToEnglish", false),
-            speechCustomWords: [...speechCustomWords(), ...projectCustomWords()], speechRemoveFillerWords: bool("speechRemoveFillerWords", true),
-            speechSilenceFiltering: bool("speechSilenceFiltering", true), ...(correctionCue() ? { speechCorrectionWord: correctionCue() } : {}),
-          },
-          canSend: () => audioGrant() !== null,
-          onText, onError,
-        });
-      },
-    },
+    recorder: nativeDictationRecorder,
     choice: voiceChoice,
     language: () => { const value = readSetting("speechLanguage", "client"); return typeof value === "string" && value ? value : "auto"; },
     removeFillers: () => readSetting("speechRemoveFillerWords", "client") !== false,
@@ -1036,6 +996,7 @@ requestAnimationFrame(() => { if (composerOwner() !== (scoped ? openThread()?.id
     openSetup: () => openSettings("/settings/voice"),
   };
   const dictation = makeDictation(dictationDeps);
+  cleanup(() => dictation.cancel());
   if (!scoped) registerSharedDictation(dictationDeps);
   // The mic button and the shortcut go through the setup flow (speech/voiceSetup.ts): settings on a first run, the setup dialog for a missing model.
   const startDictation = () => { if (dictating() && dictation.state().phase !== "error") return; void startRealVoiceInput(() => dictation.start()); };

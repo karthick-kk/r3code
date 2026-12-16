@@ -1,8 +1,20 @@
 //! Local PTY sessions and terminal RPC operations.
+//! Wire behavior derived from T3 Code (MIT), packages/contracts/src/terminal.ts
+//! and apps/server/src/terminal/Manager.ts.
+mod history;
+mod input;
+#[cfg(test)]
+mod parity_tests;
+mod replay;
+mod stream;
+
+use history::{History, Pending, BUFFER_BYTES, HISTORY_BYTES};
+use input::Input;
+use replay::{snapshot, summary, Delivered, Replay, SnapshotOptions};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
-    io::{Read, Seek, SeekFrom, Write},
+    io::Read,
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -16,24 +28,10 @@ use std::{
     process::{Command, Stdio},
 };
 use tokio::sync::broadcast;
-#[cfg(windows)]
-struct WindowsPty {
-    master: Box<dyn portable_pty::MasterPty + Send>,
-    writer: Box<dyn Write + Send>,
-}
-#[cfg(windows)]
-impl Write for WindowsPty {
-    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-        self.writer.write(data)
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.writer.flush()
-    }
-}
 #[cfg(unix)]
 type PtyMaster = std::fs::File;
 #[cfg(windows)]
-type PtyMaster = WindowsPty;
+type PtyMaster = Box<dyn portable_pty::MasterPty + Send>;
 
 type Key = (String, String);
 struct Session {
@@ -41,8 +39,9 @@ struct Session {
     worktree: Value,
     status: String,
     pid: Option<u32>,
-    history: String,
-    pending_control: String,
+    history: History,
+    pending_control: Pending,
+    replay: Replay,
     sequence: u64,
     cols: u16,
     rows: u16,
@@ -53,22 +52,14 @@ struct Session {
     has_running_subprocess: bool,
     child_command: Option<String>,
     input_count: u64,
-    paste: Option<Paste>,
+    input: Option<Input>,
 }
-/// A chunked paste in flight. Tracked so an abort or an idle sender can close
-/// the bracket on the PTY that received the start marker.
-struct Paste {
-    owner: String,
-    bracketed: bool,
-    last_write: std::time::Instant,
-    trailing: String,
-}
-const PASTE_START: &str = "\u{1b}[200~";
-const PASTE_END: &str = "\u{1b}[201~";
-const PASTE_IDLE: std::time::Duration = std::time::Duration::from_secs(15);
 #[derive(Default)]
 struct Viewer {
     streams: usize,
+    behind: usize,
+    answers_queries: bool,
+    delivered: Option<Delivered>,
     grid: Option<(u16, u16)>,
 }
 #[derive(Default)]
@@ -117,113 +108,6 @@ fn label(id: &str) -> String {
         }
     }
     id.chars().take(128).collect()
-}
-// Keep query sequences out of replayed history while forwarding raw PTY output.
-fn sanitize_history(pending: &mut String, data: &str) -> String {
-    let input = format!("{}{}", std::mem::take(pending), data);
-    let b = input.as_bytes();
-    let mut out = String::new();
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] != 0x1b {
-            let end = input[i..].find('\x1b').map_or(b.len(), |n| i + n);
-            out.push_str(&input[i..end]);
-            i = end;
-            continue;
-        }
-        let start = i;
-        i += 1;
-        if i == b.len() {
-            *pending = input[start..].into();
-            break;
-        }
-        let kind = b[i];
-        i += 1;
-        if kind == b'[' {
-            while i < b.len() && !(0x40..=0x7e).contains(&b[i]) && b[i] != 0x18 && b[i] != 0x1a {
-                i += 1;
-            }
-            if i == b.len() {
-                *pending = input[start..].into();
-                break;
-            }
-            let final_byte = b[i];
-            let body = &input[start + 2..i];
-            i += 1;
-            let numeric = |s: &str| s.bytes().all(|c| c.is_ascii_digit() || b";?".contains(&c));
-            let strip = final_byte == b'n'
-                || (final_byte == b'R' && numeric(body))
-                || (final_byte == b'c'
-                    && body
-                        .bytes()
-                        .all(|c| c.is_ascii_digit() || b">=;?".contains(&c)))
-                || (matches!(final_byte, b'p' | b'y')
-                    && body.strip_suffix('$').is_some_and(numeric))
-                || (final_byte == b'q'
-                    && body
-                        .strip_prefix('>')
-                        .is_some_and(|s| s.bytes().all(|c| c.is_ascii_digit() || c == b';')))
-                || (final_byte == b'u' && body.starts_with('?'));
-            if !strip {
-                out.push_str(&input[start..i]);
-            }
-        } else if matches!(kind, b']' | b'P' | b'^' | b'_') {
-            let content_start = i;
-            while i < b.len()
-                && b[i] != 0x18
-                && b[i] != 0x1a
-                && !(kind == b']' && b[i] == 7)
-                && b[i] != 0x1b
-            {
-                i += 1;
-            }
-            if i == b.len() || (b[i] == 0x1b && i + 1 == b.len()) {
-                *pending = input[start..].into();
-                break;
-            }
-            let content = &input[content_start..i];
-            let strip = (kind == b']'
-                && ["10;?", "11;?", "12;?", "10;rgb:", "11;rgb:", "12;rgb:"]
-                    .iter()
-                    .any(|p| content.starts_with(p)))
-                || (kind == b'P' && {
-                    let c = content.trim_start_matches(['0', '1']);
-                    c.starts_with("$q")
-                        || c.starts_with("$r")
-                        || c.starts_with("+q")
-                        || c.starts_with("+r")
-                });
-            if b[i] == 0x1b {
-                if b[i + 1] == b'\\' {
-                    i += 2;
-                }
-            } else {
-                i += 1;
-            }
-            if !strip {
-                out.push_str(&input[start..i]);
-            }
-        } else if !(0x20..=0x2f).contains(&kind) {
-            if kind != b'Z' {
-                out.push_str(&input[start..i]);
-            }
-        } else {
-            while i < b.len() && (0x20..=0x2f).contains(&b[i]) {
-                i += 1;
-            }
-            if i == b.len() {
-                *pending = input[start..].into();
-                break;
-            }
-            if b[i] != 0x1b {
-                i += 1;
-            }
-            if kind != b'Z' {
-                out.push_str(&input[start..i]);
-            }
-        }
-    }
-    out
 }
 // PTY reads can split a UTF-8 code point across arbitrary byte boundaries.
 // Retain only an incomplete suffix; invalid complete bytes still become U+FFFD.
@@ -279,24 +163,6 @@ fn terminate(pid: u32) {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn();
-}
-fn trim_history(history: &str, max: usize) -> &str {
-    let mut start = history.len().saturating_sub(max);
-    while !history.is_char_boundary(start) {
-        start += 1;
-    }
-    &history[start..]
-}
-fn bound_history(history: &mut String, max: usize) {
-    while history.len() > max || history.bytes().filter(|b| *b == b'\n').count() > 5000 {
-        if let Some(i) = history.find('\n') {
-            history.drain(..=i);
-        } else {
-            let keep = trim_history(history, max).to_owned();
-            *history = keep;
-            break;
-        }
-    }
 }
 fn wire_label(k: &Key, s: &Session) -> String {
     s.child_command
@@ -492,7 +358,6 @@ fn poll_subprocesses(weak: std::sync::Weak<TerminalManager>) {
                 continue;
             }
         };
-        let mut events = Vec::new();
         let mut sessions = manager.sessions.lock().unwrap();
         for (k, pid, mut mark, _) in running {
             let previous = quiet.remove(&k);
@@ -508,7 +373,8 @@ fn poll_subprocesses(weak: std::sync::Weak<TerminalManager>) {
                 s.child_command = command;
                 s.sequence += 1;
                 mark = mark.saturating_add(1);
-                events.push(json!({"type":"activity","threadId":k.0,"terminalId":k.1,"sequence":s.sequence,"hasRunningSubprocess":running,"label":wire_label(&k,s)}));
+                s.updated = now();
+                manager.emit(json!({"type":"activity","threadId":k.0,"terminalId":k.1,"sequence":s.sequence,"hasRunningSubprocess":running,"label":wire_label(&k,s)}));
             }
             if !running && s.sequence.saturating_add(s.input_count) == mark {
                 let count = if previous.is_some_and(|(p, m, _)| p == pid && m == mark) {
@@ -520,35 +386,8 @@ fn poll_subprocesses(weak: std::sync::Weak<TerminalManager>) {
             }
         }
         drop(sessions);
-        for event in events {
-            manager.emit(event);
-        }
         delay = poll_delay(failures, elapsed);
     }
-}
-/// Bound the unfinished sequence replayed to a viewer so it cannot push
-/// history out of the client's budget.
-fn pending_replay(held: &str) -> String {
-    const MAX: usize = 4096;
-    if held.chars().count() <= MAX {
-        return held.to_owned();
-    }
-    held.chars().take(2).collect()
-}
-fn snapshot(k: &Key, s: &Session) -> Value {
-    json!({"threadId":k.0,"terminalId":k.1,"cwd":s.cwd,"worktreePath":s.worktree,"status":s.status,"pid":s.pid,"history":s.history,"exitCode":s.exit_code,"exitSignal":s.exit_signal,"label":wire_label(k,s),"updatedAt":s.updated,"sequence":s.sequence,"cols":s.cols,"rows":s.rows,"supportsConditionalWrites":true})
-}
-fn summary(k: &Key, s: &Session) -> Value {
-    let mut v = snapshot(k, s);
-    let o = v.as_object_mut().unwrap();
-    for f in ["history", "sequence", "cols", "rows", "supportsConditionalWrites"] {
-        o.remove(f);
-    }
-    o.insert(
-        "hasRunningSubprocess".into(),
-        json!(s.has_running_subprocess),
-    );
-    v
 }
 impl TerminalManager {
     /// Snapshot all running terminal roots while the caller holds a workspace
@@ -736,14 +575,13 @@ impl TerminalManager {
                 return;
             }
             #[cfg(windows)]
-            if f.master
-                .resize(portable_pty::PtySize {
-                    rows,
-                    cols,
-                    pixel_width: 0,
-                    pixel_height: 0,
-                })
-                .is_err()
+            if f.resize(portable_pty::PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .is_err()
             {
                 return;
             }
@@ -775,11 +613,12 @@ impl TerminalManager {
         }
         self.apply_grid(k, &mut sessions, Self::shared_grid(viewers.get(k)));
     }
-    fn release_viewer(&self, k: &Key, viewer: &str) {
+    fn release_viewer(&self, k: &Key, viewer: &str, behind: bool) {
         let mut sessions = self.sessions.lock().unwrap();
         let mut viewers = self.viewers.lock().unwrap();
         if let Some(group) = viewers.get_mut(k) {
             if let Some(v) = group.get_mut(viewer) {
+                v.behind -= usize::from(behind);
                 v.streams -= 1;
                 if v.streams == 0 {
                     group.remove(viewer);
@@ -803,24 +642,19 @@ impl TerminalManager {
                     )
                 }
             };
-            let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-            let offset = len.saturating_sub(8 * 1024 * 1024);
-            f.seek(SeekFrom::Start(offset)).map_err(|e| json!({"_tag":"TerminalHistoryError","operation":"read","message":e.to_string()}))?;
-            let mut bytes = Vec::new();
-            f.read_to_end(&mut bytes).map_err(|e| json!({"_tag":"TerminalHistoryError","operation":"read","message":e.to_string()}))?;
-            if offset > 0 {
-                while bytes.first().is_some_and(|b| b & 0xc0 == 0x80) {
-                    bytes.remove(0);
-                }
-            }
-            let mut history = String::from_utf8_lossy(&bytes).into_owned();
-            bound_history(&mut history, 512 * 1024);
+            let mut history = history::read_tail(&mut f).map_err(|e| {
+                json!({"_tag":"TerminalHistoryError","operation":"read","threadId":k.0,"terminalId":k.1,"message":e.to_string()})
+            })?;
             if path != &paths[0] {
                 std::fs::write(&paths[0], &history).map_err(|e| json!({"_tag":"TerminalHistoryError","operation":"migrate","message":e.to_string()}))?;
                 let _ = std::fs::remove_file(path);
             }
             if history.contains('\x1b') {
-                history.push_str("\x1b[?1049h\x1b[<100u\x1b[=0;1u\x1b[?1049l\x1b[?1;9;66;67;1000;1002;1003;1004;1005;1006;1015;2004l\x1b[?25;1035;1036h\x1b[<100u\x1b[=0;1u\x1b[>4m");
+                const RESET: &str = "\x1b[?1049h\x1b[<100u\x1b[=0;1u\x1b[?1049l\x1b[?1;9;66;67;1000;1002;1003;1004;1005;1006;1015;2004l\x1b[?25;1035;1036h\x1b[<100u\x1b[=0;1u\x1b[>4m";
+                history = history::trim_history(&history, BUFFER_BYTES - RESET.len()).into_owned();
+                if history.contains('\x1b') {
+                    history.push_str(RESET);
+                }
             }
             return Ok(history);
         }
@@ -836,6 +670,8 @@ impl TerminalManager {
     pub(crate) fn subscribe_events(&self) -> broadcast::Receiver<Value> {
         self.sender().subscribe()
     }
+    // Keep sequence assignment and non-blocking broadcast in the same sessions
+    // critical section. Snapshot + subscribe can then use the very same boundary.
     fn emit(&self, v: Value) {
         let _ = self.sender().send(v);
     }
@@ -853,6 +689,13 @@ impl TerminalManager {
         )
     }
     pub fn open(self: &Arc<Self>, p: &Value) -> Result<Value, Value> {
+        self.open_session(p, None).map(|(snapshot, _)| snapshot)
+    }
+    fn open_session(
+        self: &Arc<Self>,
+        p: &Value,
+        attaching: Option<&SnapshotOptions>,
+    ) -> Result<(Value, broadcast::Receiver<Value>), Value> {
         let k = key(p)?;
         let cwd = p
             .get("cwd")
@@ -879,14 +722,26 @@ impl TerminalManager {
             }
             _ => {}
         }
-        let cols = grid(p, "cols", 120, 1000)?;
-        let rows = grid(p, "rows", 30, 500)?;
         let mut sessions = self.sessions.lock().unwrap();
-        if let Some(s) = sessions.get(&k) {
+        if let Some(opts) = attaching {
+            // Another caller could have reopened or closed the terminal while
+            // this attach waited for its workspace reservation.
+            if let Some(value) = self.existing_attachment(&k, p, sessions.get(&k), opts) {
+                return Ok((value, self.subscribe_events()));
+            }
+        } else if let Some(s) = sessions.get(&k) {
             if s.status == "running" && s.cwd == cwd {
-                return Ok(snapshot(&k, s));
+                return Ok((
+                    snapshot(&k, s, &SnapshotOptions::default()),
+                    self.subscribe_events(),
+                ));
             }
         }
+        let sequence = sessions.get(&k).map_or(1, |s| s.sequence + 1);
+        let cols = grid(p, "cols", sessions.get(&k).map_or(120, |s| s.cols), 1000)?;
+        let rows = grid(p, "rows", sessions.get(&k).map_or(30, |s| s.rows), 500)?;
+        let (cols, rows) =
+            Self::shared_grid(self.viewers.lock().unwrap().get(&k)).unwrap_or((cols, rows));
         let inherited = if sessions.contains_key(&k) {
             String::new()
         } else {
@@ -899,7 +754,7 @@ impl TerminalManager {
             }
         }
         #[cfg(unix)]
-        let (status, pid, master, reader, child) = {
+        let (status, pid, master, reader, writer, child) = {
             let mut master = 0;
             let mut slave = 0;
             let mut size = libc::winsize {
@@ -922,6 +777,9 @@ impl TerminalManager {
             }
             let master = unsafe { std::fs::File::from_raw_fd(master) };
             let slave = unsafe { std::fs::File::from_raw_fd(slave) };
+            let writer = master
+                .try_clone()
+                .map_err(|_| json!({"_tag":"TerminalError","message":"Could not write PTY"}))?;
             let configured_shell = p
                 .get("env")
                 .and_then(|e| e.get("T3CODE_TERMINAL_SHELL"))
@@ -1007,10 +865,11 @@ impl TerminalManager {
                 Err(_) => ("error", None, None, None),
             };
             let reader = master.as_ref().and_then(|f| f.try_clone().ok());
-            (status, pid, master, reader, child)
+            let writer = master.as_ref().map(|_| writer);
+            (status, pid, master, reader, writer, child)
         };
         #[cfg(windows)]
-        let (status, pid, master, reader, child) = {
+        let (status, pid, master, reader, writer, child) = {
             use portable_pty::{native_pty_system, CommandBuilder, PtySize};
             if let Some(env) = p.get("env").and_then(Value::as_object) {
                 if env.len() > 128
@@ -1060,25 +919,26 @@ impl TerminalManager {
                     (
                         "running",
                         pid,
-                        Some(WindowsPty {
-                            master: pair.master,
-                            writer,
-                        }),
+                        Some(pair.master),
                         Some(reader),
+                        Some(writer),
                         Some(c),
                     )
                 }
-                Err(_) => ("error", None, None, None, None),
+                Err(_) => ("error", None, None, None, None, None),
             }
         };
+        let mut history = History::default();
+        history.append(&inherited, HISTORY_BYTES);
         let s = Session {
             cwd: cwd.into(),
             worktree: p.get("worktreePath").cloned().unwrap_or(Value::Null),
             status: status.into(),
             pid,
-            history: inherited,
-            pending_control: String::new(),
-            sequence: 1,
+            history,
+            pending_control: Pending::default(),
+            replay: Replay::new(sequence, false),
+            sequence,
             cols,
             rows,
             updated: now(),
@@ -1088,13 +948,17 @@ impl TerminalManager {
             has_running_subprocess: false,
             child_command: None,
             input_count: 0,
-            paste: None,
+            input: writer.map(|w| Input::new(w, Arc::downgrade(self), k.clone(), pid)),
         };
-        let result = snapshot(&k, &s);
+        let mut result = snapshot(&k, &s, &SnapshotOptions::default());
         sessions.insert(k.clone(), s);
         self.closed.lock().unwrap().remove(&k);
+        self.emit(json!({"type":"started","threadId":k.0,"terminalId":k.1,"sequence":sequence,"snapshot":result}));
+        let events = self.subscribe_events();
         drop(sessions);
-        self.emit(json!({"type":"started","threadId":k.0,"terminalId":k.1,"sequence":1,"snapshot":result}));
+        if let Some(opts) = attaching {
+            opts.bound_started(&mut result);
+        }
         if pid.is_some() && !self.poll_started.swap(true, Ordering::AcqRel) {
             let weak = Arc::downgrade(self);
             std::thread::spawn(move || poll_subprocesses(weak));
@@ -1113,40 +977,15 @@ impl TerminalManager {
                             if data.is_empty() {
                                 continue;
                             }
-                            let mut sessions = manager.sessions.lock().unwrap();
-                            let Some(s) = sessions.get_mut(&key).filter(|s| s.pid == pid) else {
+                            if !manager.publish_output(&key, pid, data) {
                                 break;
-                            };
-                            let visible = sanitize_history(&mut s.pending_control, &data);
-                            s.history.push_str(&visible);
-                            bound_history(&mut s.history, 8 * 1024 * 1024);
-                            if !visible.is_empty() {
-                                manager.queue_persist(&key, &s.history);
                             }
-                            s.sequence += 1;
-                            s.updated = now();
-                            let event = json!({"type":"output","threadId":key.0,"terminalId":key.1,"sequence":s.sequence,"data":data});
-                            drop(sessions);
-                            manager.emit(event);
                         }
                     }
                 }
                 let tail = decode_pty_output(&mut utf8_pending, &[], true);
                 if !tail.is_empty() {
-                    let mut sessions = manager.sessions.lock().unwrap();
-                    if let Some(s) = sessions.get_mut(&key).filter(|s| s.pid == pid) {
-                        let visible = sanitize_history(&mut s.pending_control, &tail);
-                        s.history.push_str(&visible);
-                        bound_history(&mut s.history, 8 * 1024 * 1024);
-                        if !visible.is_empty() {
-                            manager.queue_persist(&key, &s.history);
-                        }
-                        s.sequence += 1;
-                        s.updated = now();
-                        let event = json!({"type":"output","threadId":key.0,"terminalId":key.1,"sequence":s.sequence,"data":tail});
-                        drop(sessions);
-                        manager.emit(event);
-                    }
+                    manager.publish_output(&key, pid, tail);
                 }
                 let status = child.wait().ok();
                 #[cfg(unix)]
@@ -1156,6 +995,9 @@ impl TerminalManager {
                     s.status = "exited".into();
                     s.pid = None;
                     s.master = None;
+                    s.input = None;
+                    s.pending_control = Pending::default();
+                    s.replay.forget_queries();
                     s.has_running_subprocess = false;
                     s.child_command = None;
                     #[cfg(unix)]
@@ -1171,12 +1013,31 @@ impl TerminalManager {
                     s.sequence += 1;
                     s.updated = now();
                     let event = json!({"type":"exited","threadId":key.0,"terminalId":key.1,"sequence":s.sequence,"exitCode":s.exit_code,"exitSignal":s.exit_signal});
-                    drop(sessions);
                     manager.emit(event);
                 }
             });
         }
-        Ok(result)
+        Ok((result, events))
+    }
+    fn publish_output(&self, key: &Key, pid: Option<u32>, data: String) -> bool {
+        let mut sessions = self.sessions.lock().unwrap();
+        let Some(s) = sessions
+            .get_mut(key)
+            .filter(|s| s.pid == pid && s.status == "running")
+        else {
+            return false;
+        };
+        let output = s.pending_control.sanitize(&data);
+        if !output.visible.is_empty() {
+            s.history.append(&output.visible, HISTORY_BYTES);
+            self.queue_persist(key, s.history.as_str());
+        }
+        s.sequence += 1;
+        s.updated = now();
+        s.replay
+            .record(s.sequence, output, !s.pending_control.is_empty());
+        self.emit(json!({"type":"output","threadId":key.0,"terminalId":key.1,"sequence":s.sequence,"data":data}));
+        true
     }
     pub fn dispatch(self: &Arc<Self>, tag: &str, p: &Value) -> Result<Value, Value> {
         self.dispatch_for_viewer(tag, p, None)
@@ -1222,7 +1083,7 @@ impl TerminalManager {
                     if let Some(pid) = s.pid {
                         terminate(pid);
                     }
-                    self.persist_immediate(&key, &s.history);
+                    self.persist_immediate(&key, s.history.as_str());
                     if p.get("deleteHistory") == Some(&json!(true)) {
                         for path in self.history_paths(&key) {
                             let _ = std::fs::remove_file(path);
@@ -1247,128 +1108,18 @@ impl TerminalManager {
             return Err(lookup(&k));
         };
         match tag {
-            "terminal.write" => {
-                let bracketed = p.get("bracketedPaste").and_then(Value::as_str);
-                let plain = p.get("plainWrite").and_then(Value::as_str);
-                let valid_phase = |v: Option<&str>| {
-                    v.is_none_or(|v| matches!(v, "start" | "continue" | "end" | "abort"))
-                };
-                let invalid = || json!({"_tag":"TerminalError","message":"Invalid terminal input"});
-                if !valid_phase(bracketed) || !valid_phase(plain) {
-                    return Err(invalid());
-                }
-                // Empty data is only meaningful as the abort of a plain write.
-                let data = p
-                    .get("data")
-                    .and_then(Value::as_str)
-                    .filter(|v| (plain == Some("abort")) == v.is_empty() && v.chars().count() <= 65536)
-                    .ok_or_else(invalid)?;
-                let expected = match p.get("expectedPid") {
-                    None | Some(Value::Null) => None,
-                    Some(v) => Some(
-                        v.as_u64()
-                            .filter(|n| *n > 0 && *n <= u64::from(u32::MAX))
-                            .ok_or_else(invalid)? as u32,
-                    ),
-                };
-                if expected.is_some() && (s.pid != expected || s.status != "running") {
-                    return Err(json!({"_tag":"TerminalProcessChangedError"}));
-                }
-                if s.master.is_none() {
-                    if s.status != "exited" {
-                        return Err(
-                            json!({"_tag":"TerminalNotRunningError","threadId":k.0,"terminalId":k.1,"message":"Terminal is not running"}),
-                        );
-                    }
-                    return Ok(Value::Null);
-                }
-                let werr = |m: &str| json!({"_tag":"TerminalWriteError","threadId":k.0,"terminalId":k.1,"terminalPid":s.pid,"message":m});
-                let phase = bracketed.or(plain);
-                if phase.is_some()
-                    && (viewer.is_none()
-                        || p.get("binary") == Some(&json!(true))
-                        || p.get("reply") == Some(&json!(true))
-                        || (bracketed.is_some() && plain.is_some()))
-                {
-                    return Err(werr("Invalid split terminal write"));
-                }
-                let is_bracketed = bracketed.is_some();
-                // A sender that went quiet cannot close its bracket; close it for them.
-                if s.paste.as_ref().is_some_and(|x| x.last_write.elapsed() >= PASTE_IDLE) {
-                    if let Some(old) = s.paste.take() {
-                        if old.bracketed {
-                            if let Some(f) = s.master.as_mut() {
-                                let _ = f.write_all(PASTE_END.as_bytes());
-                            }
-                        }
-                    }
-                }
-                let mut out: Option<&str> = Some(data);
-                match phase {
-                    Some(phase @ ("continue" | "end" | "abort")) => {
-                        let active = s
-                            .paste
-                            .as_ref()
-                            .is_some_and(|x| Some(x.owner.as_str()) == viewer && x.bracketed == is_bracketed);
-                        if !active {
-                            if phase == "abort" {
-                                return Ok(Value::Null);
-                            }
-                            return Err(werr("Split terminal write is no longer active"));
-                        }
-                        let paste = s.paste.as_mut().unwrap();
-                        if is_bracketed
-                            && phase == "end"
-                            && !format!("{}{}", paste.trailing, data).ends_with(PASTE_END)
-                        {
-                            return Err(werr("Missing end of bracketed paste"));
-                        }
-                        paste.last_write = std::time::Instant::now();
-                        if phase == "continue" {
-                            let all = format!("{}{}", paste.trailing, data);
-                            let keep = all.chars().count().saturating_sub(PASTE_END.len() - 1);
-                            paste.trailing = all.chars().skip(keep).collect();
-                        } else {
-                            s.paste = None;
-                            if phase == "abort" {
-                                out = if is_bracketed { Some(PASTE_END) } else { None };
-                            }
-                        }
-                    }
-                    Some("start") => {
-                        if s.paste.as_ref().is_some_and(|x| Some(x.owner.as_str()) == viewer) {
-                            return Err(werr("Split terminal write already active"));
-                        }
-                        if is_bracketed && !data.starts_with(PASTE_START) {
-                            return Err(werr("Missing start of bracketed paste"));
-                        }
-                        let keep = data.chars().count().saturating_sub(PASTE_END.len() - 1);
-                        s.paste = Some(Paste {
-                            owner: viewer.unwrap_or_default().to_owned(),
-                            bracketed: is_bracketed,
-                            last_write: std::time::Instant::now(),
-                            trailing: data.chars().skip(keep).collect(),
-                        });
-                    }
-                    _ => {}
-                }
-                if let (Some(out), Some(f)) = (out, s.master.as_mut()) {
-                    f.write_all(out.as_bytes()).map_err(|_| werr("Failed to write to terminal"))?;
-                    s.input_count = s.input_count.saturating_add(1);
-                }
-            }
+            "terminal.write" => self.write_input(&k, s, p, viewer)?,
             "terminal.clear" => {
-                // Controls embedded in an unfinished CSI already ran before the clear.
-                if s.pending_control.starts_with("\u{1b}[") {
-                    s.pending_control.retain(|c| c > '\u{0f}');
-                }
-                s.history.clear();
+                s.pending_control.after_clear();
+                s.history = History::default();
                 self.persist_immediate(&k, "");
                 s.sequence += 1;
                 s.updated = now();
-                let mut event = json!({"type":"cleared","threadId":k.0,"terminalId":k.1,"sequence":s.sequence});
+                s.replay = Replay::new(s.sequence, !s.pending_control.is_empty());
+                let mut event =
+                    json!({"type":"cleared","threadId":k.0,"terminalId":k.1,"sequence":s.sequence});
                 if !s.pending_control.is_empty() {
-                    event["pendingControlSequence"] = json!(pending_replay(&s.pending_control));
+                    event["pendingControlSequence"] = Value::String(s.pending_control.replay());
                 }
                 self.emit(event);
             }
@@ -1400,121 +1151,6 @@ impl TerminalManager {
             _ => {}
         }
         Ok(Value::Null)
-    }
-    #[allow(clippy::possible_missing_else)]
-    pub fn stream(
-        self: &Arc<Self>,
-        tag: &str,
-        p: &Value,
-    ) -> tokio::sync::mpsc::Receiver<Result<Vec<Value>, Value>> {
-        self.stream_for_viewer(tag, p, None)
-    }
-    #[allow(clippy::possible_missing_else)]
-    pub fn stream_for_viewer(
-        self: &Arc<Self>,
-        tag: &str,
-        p: &Value,
-        viewer: Option<&str>,
-    ) -> tokio::sync::mpsc::Receiver<Result<Vec<Value>, Value>> {
-        let (tx, rx) = tokio::sync::mpsc::channel(16);
-        let viewer = viewer
-            .map(str::to_owned)
-            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-        let mut events = self.sender().subscribe();
-        let manager = self.clone();
-        let tag = tag.to_owned();
-        let p = p.clone();
-        tokio::spawn(async move {
-            let metadata = tag == "subscribeTerminalMetadata";
-            let k = if metadata {
-                None
-            } else {
-                match key(&p) {
-                    Ok(k) => Some(k),
-                    Err(e) => {
-                        let _ = tx.send(Err(e)).await;
-                        return;
-                    }
-                }
-            };
-            if tag == "terminal.attach" {
-                let grid = match (p.get("cols"), p.get("rows")) {
-                    (Some(_), Some(_)) => {
-                        match (grid(&p, "cols", 0, 1000), grid(&p, "rows", 0, 500)) {
-                            (Ok(c), Ok(r)) => Some((c, r)),
-                            _ => None,
-                        }
-                    }
-                    _ => None,
-                };
-                manager.retain_viewer(k.as_ref().unwrap(), &viewer, grid);
-            }
-            let initial = if metadata {
-                let sessions = manager.sessions.lock().unwrap();
-                let mut terminals: Vec<_> = sessions.iter().map(|(k, s)| summary(k, s)).collect();
-                terminals.sort_by(|a, b| b["updatedAt"].as_str().cmp(&a["updatedAt"].as_str()));
-                Ok(json!({"type":"snapshot","terminals":terminals}))
-            } else {
-                let key = k.as_ref().unwrap();
-                let existing = manager
-                    .sessions
-                    .lock()
-                    .unwrap()
-                    .get(key)
-                    .map(|s| snapshot(key, s));
-                match existing {
-                    Some(s) => Ok(json!({"type":"snapshot","snapshot":s})),
-                    None if tag == "terminal.attach"
-                        && p.get("resume") == Some(&json!(true))
-                        && manager.closed.lock().unwrap().contains(key) =>
-                    {
-                        Ok(json!({"type":"closed","threadId":key.0,"terminalId":key.1}))
-                    }
-                    None if tag == "terminal.attach" && p.get("cwd").is_some() => manager
-                        .open(&p)
-                        .map(|s| json!({"type":"snapshot","snapshot":s})),
-                    None => Err(lookup(key)),
-                }
-            };
-            if tag == "terminal.attach" && initial.is_ok() {
-                let mut sessions = manager.sessions.lock().unwrap();
-                let viewers = manager.viewers.lock().unwrap();
-                manager.apply_grid(
-                    k.as_ref().unwrap(),
-                    &mut sessions,
-                    Self::shared_grid(viewers.get(k.as_ref().unwrap())),
-                );
-            }
-            let mut initial = initial;
-            if let Some(max) = p.get("maxHistoryBytes").and_then(Value::as_u64) {
-                if let Ok(event) = &mut initial {
-                    if let Some(history) = event.pointer_mut("/snapshot/history") {
-                        if let Some(value) = history.as_str() {
-                            *history = json!(trim_history(value, max as usize));
-                        }
-                    }
-                }
-            }
-            let mut floor = initial
-                .as_ref()
-                .ok()
-                .and_then(|v| v["snapshot"]["sequence"].as_u64())
-                .unwrap_or(0);
-            let failed = initial.is_err();
-            if tx.send(initial.map(|v| vec![v])).await.is_err() || failed {
-                if tag == "terminal.attach" {
-                    manager.release_viewer(k.as_ref().unwrap(), &viewer);
-                }
-                return;
-            }
-            loop {
-                tokio::select! { _=tx.closed()=>break, event=events.recv()=> { match event { Ok(mut event)=> { if metadata { let kind=event["type"].as_str().unwrap_or(""); if ["output","cleared"].contains(&kind) {continue} let key=(event["threadId"].as_str().unwrap_or("").to_owned(),event["terminalId"].as_str().unwrap_or("").to_owned()); event=if kind=="closed" {json!({"type":"remove","threadId":key.0,"terminalId":key.1})} else { let sessions=manager.sessions.lock().unwrap(); match sessions.get(&key) {Some(s)=>json!({"type":"upsert","terminal":summary(&key,s)}),None=>continue} }; } else { let key=k.as_ref().unwrap(); if event["threadId"]!=key.0 || event["terminalId"]!=key.1 || event["sequence"].as_u64().is_some_and(|n|n<=floor) {continue} if event["type"]=="started" { event=json!({"type":"snapshot","snapshot":event["snapshot"]}); } } if tx.send(Ok(vec![event])).await.is_err(){break} }, Err(broadcast::error::RecvError::Lagged(_))=> { if let Some(key)=&k { let snap=manager.sessions.lock().unwrap().get(key).map(|s|snapshot(key,s)); let e=match snap {Some(mut s)=>{ floor=s["sequence"].as_u64().unwrap_or(0); if let Some(max)=p.get("maxHistoryBytes").and_then(Value::as_u64) { if let Some(h)=s["history"].as_str() { s["history"]=json!(trim_history(h,max as usize)); } } json!({"type":"snapshot","snapshot":s}) },None=>json!({"type":"closed","threadId":key.0,"terminalId":key.1})}; if tx.send(Ok(vec![e])).await.is_err(){break} } }, Err(_)=>break } } }
-            }
-            if tag == "terminal.attach" {
-                manager.release_viewer(k.as_ref().unwrap(), &viewer);
-            }
-        });
-        rx
     }
 }
 
@@ -1600,7 +1236,8 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(30), async {
             loop {
                 let event = stream.recv().await.unwrap().unwrap();
-                if event[0]["type"] == "activity" && event[0]["hasRunningSubprocess"] == true
+                if event[0]["type"] == "activity"
+                    && event[0]["hasRunningSubprocess"] == true
                     && event[0]["label"] == "sleep"
                 {
                     break;
@@ -1641,13 +1278,13 @@ mod tests {
     }
     #[test]
     fn history_removes_split_queries_but_preserves_formatting() {
-        let mut pending = String::new();
-        assert_eq!(sanitize_history(&mut pending, "a\x1b[3"), "a");
-        assert_eq!(sanitize_history(&mut pending, "1mred\x1b[6"), "\x1b[31mred");
-        assert_eq!(sanitize_history(&mut pending, "n!\x1b]10;?\x07end"), "!end");
+        let mut pending = Pending::default();
+        assert_eq!(pending.sanitize("a\x1b[3").visible, "a");
+        assert_eq!(pending.sanitize("1mred\x1b[6").visible, "\x1b[31mred");
+        assert_eq!(pending.sanitize("n!\x1b]10;?\x07end").visible, "!end");
         assert!(pending.is_empty());
-        assert_eq!(sanitize_history(&mut pending, "\x1bZx"), "x");
-        assert_eq!(trim_history("a界b", 3), "b");
+        assert_eq!(pending.sanitize("\x1bZx").visible, "x");
+        assert_eq!(history::trim_history("a界b", 3), "b");
     }
     #[cfg(unix)]
     #[tokio::test]
@@ -1660,27 +1297,70 @@ mod tests {
         let pid = first[0]["snapshot"]["pid"].as_u64().unwrap();
         let write = |extra: Value, viewer: Option<&str>| {
             let mut p = json!({"threadId":"cond", "terminalId":"term-1", "data":"x"});
-            p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            p.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
             manager.dispatch_for_viewer("terminal.write", &p, viewer)
         };
         assert!(write(json!({"expectedPid":pid, "data":":\n"}), None).is_ok());
-        assert_eq!(write(json!({"expectedPid":pid + 1}), None).unwrap_err()["_tag"], "TerminalProcessChangedError");
+        assert_eq!(
+            write(json!({"expectedPid":pid + 1}), None).unwrap_err()["_tag"],
+            "TerminalProcessChangedError"
+        );
         // Empty data is valid only as the abort of a plain write.
-        assert_eq!(write(json!({"data":""}), None).unwrap_err()["_tag"], "TerminalError");
+        assert_eq!(
+            write(json!({"data":""}), None).unwrap_err()["_tag"],
+            "TerminalError"
+        );
         assert!(write(json!({"data":"", "plainWrite":"abort"}), Some("v1")).is_ok());
-        assert_eq!(write(json!({"data":"x", "plainWrite":"abort"}), Some("v1")).unwrap_err()["_tag"], "TerminalError");
+        assert_eq!(
+            write(json!({"data":"x", "plainWrite":"abort"}), Some("v1")).unwrap_err()["_tag"],
+            "TerminalError"
+        );
         // A split write needs a viewer and an active paste to continue.
-        assert_eq!(write(json!({"plainWrite":"start"}), None).unwrap_err()["_tag"], "TerminalWriteError");
-        assert_eq!(write(json!({"plainWrite":"continue"}), Some("v1")).unwrap_err()["_tag"], "TerminalWriteError");
+        assert_eq!(
+            write(json!({"plainWrite":"start"}), None).unwrap_err()["_tag"],
+            "TerminalWriteError"
+        );
+        assert_eq!(
+            write(json!({"plainWrite":"continue"}), Some("v1")).unwrap_err()["_tag"],
+            "TerminalWriteError"
+        );
         assert!(write(json!({"plainWrite":"start"}), Some("v1")).is_ok());
         assert!(write(json!({"plainWrite":"continue"}), Some("v1")).is_ok());
         assert!(write(json!({"data":"", "plainWrite":"abort"}), Some("v1")).is_ok());
-        assert_eq!(write(json!({"plainWrite":"continue"}), Some("v1")).unwrap_err()["_tag"], "TerminalWriteError");
-        assert_eq!(write(json!({"bracketedPaste":"start", "data":"no marker"}), Some("v1")).unwrap_err()["_tag"], "TerminalWriteError");
-        assert!(write(json!({"bracketedPaste":"start", "data":"\u{1b}[200~hi"}), Some("v1")).is_ok());
-        assert_eq!(write(json!({"bracketedPaste":"end", "data":"tail"}), Some("v1")).unwrap_err()["_tag"], "TerminalWriteError");
-        assert!(write(json!({"bracketedPaste":"end", "data":"\u{1b}[201~"}), Some("v1")).is_ok());
-        manager.dispatch("terminal.close", &json!({"threadId":"cond", "terminalId":"term-1"})).unwrap();
+        assert_eq!(
+            write(json!({"plainWrite":"continue"}), Some("v1")).unwrap_err()["_tag"],
+            "TerminalWriteError"
+        );
+        assert_eq!(
+            write(
+                json!({"bracketedPaste":"start", "data":"no marker"}),
+                Some("v1")
+            )
+            .unwrap_err()["_tag"],
+            "TerminalWriteError"
+        );
+        assert!(write(
+            json!({"bracketedPaste":"start", "data":"\u{1b}[200~hi"}),
+            Some("v1")
+        )
+        .is_ok());
+        assert_eq!(
+            write(json!({"bracketedPaste":"end", "data":"tail"}), Some("v1")).unwrap_err()["_tag"],
+            "TerminalWriteError"
+        );
+        assert!(write(
+            json!({"bracketedPaste":"end", "data":"\u{1b}[201~"}),
+            Some("v1")
+        )
+        .is_ok());
+        manager
+            .dispatch(
+                "terminal.close",
+                &json!({"threadId":"cond", "terminalId":"term-1"}),
+            )
+            .unwrap();
         assert_eq!(
             manager.dispatch("terminal.write", &json!({"threadId":"cond", "terminalId":"term-1", "data":"x", "expectedPid":pid})).unwrap_err()["_tag"],
             "TerminalProcessChangedError"
@@ -1721,7 +1401,8 @@ mod tests {
                 .unwrap()
                 .get(&("thread".into(), "term-1".into()))
                 .unwrap()
-                .history,
+                .history
+                .as_str(),
             ""
         );
         manager

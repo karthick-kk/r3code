@@ -163,6 +163,17 @@ test("panelLogic opens and restores issue surface & readLinkedIssues parses thre
   expect(detail.events[0]!.kind).toBe("labeled");
 });
 
+test("issue and comment reactions keep the host's actors and viewer state", () => {
+  const reaction = { content: "thumbs-up", count: 2, actors: ["bob"], viewerHasReacted: true };
+  const detail = parseIssueDetail({
+    key: "42", title: "Fix", reactions: [reaction],
+    comments: [{ id: "c1", reactions: [reaction] }, { id: "c2" }],
+  });
+  expect(detail.reactions).toEqual([reaction]);
+  expect(detail.comments[0]?.reactions).toEqual([reaction]);
+  expect(detail.comments[1]?.reactions).toBeUndefined();
+});
+
 test("createIssueListModel retryFailed refetches only failed environments (#39536)", async () => {
   let failEnv2 = true;
   const calls: string[] = [];

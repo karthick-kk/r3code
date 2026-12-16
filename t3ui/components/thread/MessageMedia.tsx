@@ -2,6 +2,7 @@
 // TimelineUserMessageRow.tsx (media block, UserFileCard) and chat/ComposerImageThumbnail.tsx.
 // The bytes come through the same signed-asset reader the preview uses.
 import { writeFile } from "fs/promises";
+import { MAX_FILE_BYTES } from "../../backend/attachments";
 import { homedir } from "os";
 import { showToast } from "../toast";
 import { effect, Image, signal, Text, View } from "nsh";
@@ -118,6 +119,8 @@ function Collage(props: { images: MessageAttachment[]; load: AttachmentLoader; o
 export async function downloadAttachment(attachment: MessageAttachment, load: AttachmentLoader, write: (path: string, data: Uint8Array) => Promise<void> = (path, data) => writeFile(path, data)): Promise<string | null> {
   const path = `${homedir()}/Downloads/${attachment.name.replace(/[\\/]/g, "_")}`;
   try {
+    // This download helper must materialize a Blob. The path upload grant is not a larger read budget.
+    if (attachment.sizeBytes > MAX_FILE_BYTES) throw new Error("Files over 50 MB cannot be saved in this client.");
     const blob = await load(attachment.id, { signal: new AbortController().signal, maxBytes: Math.max(attachment.sizeBytes, 1) });
     await write(path, new Uint8Array(await blob.arrayBuffer()));
     showToast({ type: "success", title: `Saved ${userMessageFileLabel(attachment)}`, description: path });

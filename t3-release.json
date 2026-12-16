@@ -1,8 +1,17 @@
 {
-  "tag": "v0.1.13",
-  "version": "0.1.13",
-  "commit": "bc0f04da94f64b5e487c598761a43b4cf06b2ac9",
-  "url": "https://github.com/pingdotgg/t3code/releases/tag/v0.1.13",
-  "publishedAt": "2026-11-26T19:32:24Z",
+  "tag": "v0.1.16",
+  "version": "0.1.16",
+  "commit": "64fe9a63cd58b36bf61ef950796c1a2f7fcfcbff",
+  "url": "https://github.com/pingdotgg/t3code/releases/tag/v0.1.16",
+  "publishedAt": "2026-12-12T12:02:00Z",
+  "sourceTree": "20cbfc0cbb95ede90d7c25234948d7f55d950770",
+  "gitArchiveSha256": "25da4ac73cc3079b44ed3e78269c06bf302b1683ceece3c28f0af52e53b28549",
+  "sourceSha256": {
+    "LICENSE": "935d8f2af0c703f9c39517ee57cc4930b19d02d533be930b63f0e82f93614b43",
+    "apps/server/src/provider/model-manifest.json": "34c354f981f7d7cf7e1a1617e85b1cc3b2bc735818ee148f17273ee945e4f816",
+    "apps/web/src/index.css": "cd30384987070d0997f0c0dccf623487bd21f74a51beac0f0a857aface51a741",
+    "packages/shared/src/themePalettes.ts": "853e4b681ef024f949a8294df13e90b4009e1ce048b5c96d698b4f551bd7309d",
+    "pnpm-lock.yaml": "0452ab4286670a116abb1e5351e68c05d12d10e184afec89a8d68678e0ff5ec2"
+  },
   "mainSyncCommit": "068332c603ce5ca40ad5a96a09cffa34ebd05dff"
 }

@@ -11,6 +11,7 @@
 // - Releases: nothing better is known; send the user to the project's releases page.
 import { signal } from "nsh";
 import { desktop } from "./runtime";
+import { GITHUB_RELEASES_PAGE } from "./githubReleases";
 
 export type StartupRecoveryOffer =
   | { kind: "managed-policy"; message: string }
@@ -18,7 +19,7 @@ export type StartupRecoveryOffer =
   | { kind: "releases" };
 
 /** desktopUpdate.ts DEFAULT_REPOSITORY / AboutPanel's "View project" link: this port's own releases page. */
-export const STARTUP_RECOVERY_RELEASES_URL = "https://github.com/pingdotgg/t3code/releases";
+export const STARTUP_RECOVERY_RELEASES_URL = GITHUB_RELEASES_PAGE;
 
 const LAST_STARTED_VERSION_KEY = "desktop-last-started-version";
 

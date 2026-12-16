@@ -28,6 +28,7 @@ export interface SettingsSearchAvailability {
   managedTunnelActive?: boolean;
   hasPeerLinkHost?: boolean;
   hasFastWorktreeCheckoutEnvironment?: boolean;
+  hasThreadGroupsEnvironment?: boolean;
   /** An environment without a provider allow-list, which hides text generators. */
   hasTextGeneratorsEnvironment?: boolean;
   hasPrimaryEnvironment?: boolean;
@@ -102,6 +103,7 @@ export function filterAvailableSettingsSearchItems(
       (!item.requiresThreadAutoSettlement || availability.hasThreadAutoSettlement) &&
       (!item.managedTunnelOnly || availability.managedTunnelActive === true) &&
       (!item.peerLinksOnly || availability.hasPeerLinkHost === true) &&
+      (!item.threadGroupsOnly || availability.hasThreadGroupsEnvironment === true) &&
       (!item.fastWorktreeCheckoutOnly || availability.hasFastWorktreeCheckoutEnvironment === true) &&
       (!item.textGeneratorsOnly || availability.hasTextGeneratorsEnvironment === true),
   );

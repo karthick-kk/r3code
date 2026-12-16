@@ -1,7 +1,7 @@
 // The rows of the right panel's "Open a surface" launcher and its add-surface menu (RightPanelTabs.tsx:
 // RightPanelEmptyState, addSurfaceActions), and the keys that drive them. Pure, so the rules are tested without an engine.
 
-export type LauncherId = "browser" | "terminal" | "files" | "diff" | "pull-request" | "pull-requests" | "device" | "side-chat";
+export type LauncherId = "browser" | "terminal" | "files" | "diff" | "pull-request" | "pull-requests" | "device" | "subagents" | "side-chat";
 
 export interface LauncherState {
   /** A thread with a workspace: the browser opens. */
@@ -13,6 +13,8 @@ export interface LauncherState {
   pullRequests: boolean;
   /** A thread is open: devices are offered. */
   device: boolean;
+  /** Only offered on server threads; disabled when there are no subagents. */
+  subagents: boolean | null;
   /** `sideChatsOffered` (ChatView.tsx): the row exists only then. */
   sideChatOffered: boolean;
   /** Why a side chat cannot start now (`sideChatDisabledReason`), or null. */
@@ -28,10 +30,7 @@ export interface LauncherRow {
   available: boolean;
   /** The reason an unavailable row gives in its tooltip. */
   hint: string;
-  /**
-   * The reference defines a description for Device and Side chat but renders it nowhere
-   * (RightPanelTabs.tsx:390, :401), so the row carries it and the view does not draw it.
-   */
+  /** The reference defines descriptions but does not draw them in the launcher. */
   description?: string;
 }
 
@@ -44,6 +43,7 @@ export const SURFACE_UNAVAILABLE_HINTS = {
   pullRequest: "No pull request on this branch yet.",
   pullRequests: "No linked pull requests available.",
   device: "Available from a thread.",
+  subagents: "No subagents in this thread yet.",
   sideChat: "Available after the first message.",
 } as const;
 
@@ -56,13 +56,15 @@ export const SURFACE_DISABLED_REASONS = {
   pullRequest: "This thread's branch has no pull request yet.",
   pullRequests: "No linked pull requests are available for this thread.",
   device: "Devices are only available from a thread.",
+  subagents: "This thread has no subagents yet.",
   sideChat: "Side chats start after the first message.",
 } as const;
 
 export const DEVICE_DESCRIPTION = "Watch an iOS Simulator or Android Emulator.";
+export const SUBAGENTS_DESCRIPTION = "Watch and open subagents running for this thread.";
 export const SIDE_CHAT_DESCRIPTION = "Ask a side question while this thread keeps working.";
 
-/** The rows in the reference's order: Browser, Terminal, Files, Diff, Pull request, Linked pull requests, Device, Side chat (when offered). */
+/** RightPanelTabs: optional Subagents and Side chat follow Device. */
 export function launcherRows(state: LauncherState, copy: "launcher" | "menu" = "launcher"): LauncherRow[] {
   const hints = copy === "launcher" ? SURFACE_UNAVAILABLE_HINTS : SURFACE_DISABLED_REASONS;
   const rows: LauncherRow[] = [
@@ -74,6 +76,9 @@ export function launcherRows(state: LauncherState, copy: "launcher" | "menu" = "
     { id: "pull-requests", label: "Linked pull requests", icon: "link", shortcut: "L", available: state.pullRequests, hint: hints.pullRequests },
     { id: "device", label: "Device", icon: "smartphone", shortcut: "M", available: state.device, hint: hints.device, description: DEVICE_DESCRIPTION },
   ];
+  if (state.subagents !== null) {
+    rows.push({ id: "subagents", label: "Subagents", icon: "bot", shortcut: "A", available: state.subagents, hint: hints.subagents, description: SUBAGENTS_DESCRIPTION });
+  }
   if (state.sideChatOffered) {
     rows.push({
       id: "side-chat", label: "Side chat", icon: "messages-square", shortcut: "S", available: state.sideChatReason === null,

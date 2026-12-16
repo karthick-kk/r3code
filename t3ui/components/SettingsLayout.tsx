@@ -10,7 +10,7 @@ import { Icon } from "./Icons";
 import { ComposerIcon } from "./composer/ComposerIcon";
 import { Input, Menu, MenuItem, Slider, Switch } from "nsh/base";
 import { SettingsIcon } from "../pages/settings/SettingsIcon";
-import { trackOpenChange, useOverlayOpen } from "./rightPanel/nativeOcclusion";
+import { useOverlayOpen } from "./rightPanel/nativeOcclusion";
 import { tokenAlpha } from "./composer/tokenColor";
 import { codeTextStyle } from "../typography";
 import { createHover } from "./hoverReveal";
@@ -131,11 +131,13 @@ export function SettingsDivider() {
 export function SettingsSwitch(props: {
   label: string;
   checked: boolean;
+  disabled?: boolean;
   onChange: (next: boolean) => void;
 }) {
   return (
     <Switch
       checked={props.checked}
+      disabled={props.disabled}
       onChange={(e: { checked?: boolean; value?: boolean }) =>
         props.onChange(Boolean(e?.checked ?? e?.value))
       }
@@ -148,7 +150,7 @@ export function SettingsSwitch(props: {
       // ui/switch.tsx at its `sm:` size: thumb 16 -> a (16+2) x (16*2-2) = 18 x 30 track,
       // 2pt inset, a 14pt thumb that travels thumb-4 = 12pt; bg-primary when on, bg-input
       // when off, and in dark an off thumb is muted-foreground.
-      class="h-[18px] w-[30px] items-center"
+      class="h-[18px] w-[30px] items-center disabled:opacity-50"
       trackClass="h-[18px] w-[30px] justify-center rounded-full p-[2px] bg-input checked:bg-primary transition-colors duration-200 ease-in-out"
       thumbClass="size-3.5 rounded-full bg-background dark:bg-muted-foreground checked:bg-background dark:checked:bg-background checked:translate-x-3 transition-transform duration-150 ease-in-out"
     />
@@ -163,6 +165,7 @@ export function SettingsSwitch(props: {
 export function SettingsSelect(props: {
   label: string;
   value: string;
+  disabled?: boolean;
   options: { value: string; label: string | null; /** A section header over adjacent options with the same group. */ group?: string | null; /** Muted text at the end of the row (the viewport presets' sizes). */ detail?: string | null; /** A muted line under the label (the permissions select). */ description?: string | null; /** A ComposerIcon name drawn before the label (the permissions select). */ icon?: string | null; /** It cannot be chosen (a managed policy denies it): the description is replaced by this reason. */ disabled?: boolean }[];
   onChange: (next: string) => void;
   /** The web's `<SelectTrigger size="sm" className="w-full sm:w-N">`: a 28pt trigger of that fixed width. */
@@ -194,12 +197,13 @@ export function SettingsSelect(props: {
   const hasDetails = props.options.some((o) => o.detail);
   // The popup is drawn above a native WebView, so it registers with the occlusion registry while open.
   const open = signal(false);
-  useOverlayOpen(() => open(), "settings select");
+  const isOpen = () => !props.disabled && open();
+  useOverlayOpen(isOpen, "settings select");
   let lastGroup: string | null | undefined;
   return (
     <Menu
-      open={open()}
-      onOpenChange={trackOpenChange(open)}
+      open={isOpen()}
+      onOpenChange={(event) => open.set(!props.disabled && event.open)}
       // Every settings select opens `align="end"` (SettingsPanels.tsx), the popup's right edge on the trigger's.
       align="end"
       // SelectPopup: `dropdown-glass rounded-lg` over a `p-1` list with a deep shadow. `w-max` (as every
@@ -217,7 +221,8 @@ export function SettingsSelect(props: {
         // bg-background dark:bg-input/32 border-input`, min-h-7, gap-1.5, px 9 (+ border). The row gives
         // every select trigger `min-w-40`; most also fix a width (`sm:w-40`, `sm:w-56`).
         <View
-          class="h-7 min-w-40 flex-row items-center justify-between gap-1.5 rounded-lg border border-input bg-background px-[9px] dark:bg-input-32"
+          disabled={props.disabled}
+          class="h-7 min-w-40 flex-row items-center justify-between gap-1.5 rounded-lg border border-input bg-background px-[9px] dark:bg-input-32 disabled:opacity-50"
           style={compact ? { width: props.compactWidth } : undefined}
           testID={`${props.label} = ${props.value}`}
           accessibilityLabel={`${props.label} = ${props.value}`}
@@ -244,7 +249,7 @@ export function SettingsSelect(props: {
               accessibilityLabel={option.label ?? option.value}
               role="menuitemradio"
               checked={props.value === option.value}
-              disabled={option.disabled}
+              disabled={props.disabled || option.disabled}
               // SelectItem: `min-h-7 rounded-sm px-2 py-1 text-sm`, highlighted bg-accent, chosen bg-foreground/8
               // (drawn with the accent tint: the theme has no flattened foreground-8). The web draws no check mark.
               class="min-h-7 flex-row items-center rounded-sm px-2 py-1 text-sm text-popover-foreground checked:bg-accent-50 hover:bg-accent"
@@ -287,7 +292,8 @@ function InlineSettingsSelect(props: SettingsSelectProps) {
     <View class="gap-1">
       <View
         role="button"
-        class="h-7 min-w-40 flex-row items-center justify-between gap-1.5 rounded-lg border border-input bg-background px-[9px] dark:bg-input-32"
+        disabled={props.disabled}
+        class="h-7 min-w-40 flex-row items-center justify-between gap-1.5 rounded-lg border border-input bg-background px-[9px] dark:bg-input-32 disabled:opacity-50"
         style={props.compactWidth !== undefined ? { width: props.compactWidth } : undefined}
         testID={`${props.label} = ${props.value}`}
         accessibilityLabel={`${props.label} = ${props.value}`}
@@ -298,7 +304,7 @@ function InlineSettingsSelect(props: SettingsSelectProps) {
         <Text class="min-w-0 flex-1 text-sm text-foreground">{triggerText()}</Text>
         <View class="-mr-1 opacity-70"><Icon name="chevron-down" size={14} tint={token("icon-muted")} /></View>
       </View>
-      {open() ? (
+      {!props.disabled && open() ? (
         <View class="rounded-lg border border-border bg-popover p-1" accessibilityLabel={`${props.label} options`}>
           {props.search ? <Input value={query()} accessibilityLabel={props.search.label} placeholder={props.search.placeholder} onChange={(e: { value: string }) => query.set(e.value)} class="mb-1 h-7 rounded-md border border-input bg-background px-2 text-sm text-foreground" /> : null}
           {props.search && shown().length === 0 ? <Text class="px-2 py-1.5 text-sm text-muted-foreground">{props.search.empty}</Text> : null}

@@ -46,7 +46,12 @@ export function IssueSavedViewsMenu(props: {
     }).catch(() => {});
   }
   const selectedId = signal<string | null>(null);
-  const editor = signal<{ id?: string; name: string } | null>(null);
+  const editor = signal<{ id?: string } | null>(null);
+  const draft = signal("");
+  function edit(view?: IssueSavedView) {
+    draft.set(view?.name ?? "");
+    editor.set({ id: view?.id });
+  }
   const anchor = createAnchor();
 
   const selectedView = () => {
@@ -60,7 +65,7 @@ export function IssueSavedViewsMenu(props: {
   };
   const nameError = () => {
     const current = editor();
-    return current ? issueViewNameError(current.name, savedViews(), current.id) : null;
+    return current ? issueViewNameError(draft(), savedViews(), current.id) : null;
   };
 
   async function persist(update: (current: readonly IssueSavedView[]) => IssueSavedView[]): Promise<boolean> {
@@ -89,7 +94,7 @@ export function IssueSavedViewsMenu(props: {
   async function saveEditor() {
     const current = editor();
     if (!current || nameError()) return;
-    const trimmed = current.name.trim();
+    const trimmed = draft().trim();
     const prefs = normalizeIssuePreferences(props.preferences());
     if (current.id) {
       const targetId = current.id;
@@ -149,7 +154,7 @@ export function IssueSavedViewsMenu(props: {
               const prefs = normalizeIssuePreferences(props.preferences());
               void persist((list) => list.map((item) => (item.id === view.id ? { ...item, preferences: prefs } : item)));
             } else {
-              editor.set({ name: "" });
+              edit();
             }
           }}
           class={MENU_ITEM_ROW_CLASS}
@@ -159,7 +164,7 @@ export function IssueSavedViewsMenu(props: {
         </MenuItem>
         {selectedView() ? (
           <>
-            <MenuItem accessibilityLabel="Rename view" onSelect={() => editor.set({ id: selectedView()!.id, name: selectedView()!.name })} class={MENU_ITEM_ROW_CLASS}>
+            <MenuItem accessibilityLabel="Rename view" onSelect={() => edit(selectedView() ?? undefined)} class={MENU_ITEM_ROW_CLASS}>
               <PRIcon name="pencil" size={MENU_ITEM_ICON_SIZE} />
               <Text class="text-sm text-foreground">Rename view...</Text>
             </MenuItem>
@@ -205,9 +210,9 @@ export function IssueSavedViewsMenu(props: {
             accessibilityLabel="View name"
             placeholder="Assigned open bugs"
             maxLength={ISSUE_VIEW_NAME_MAX_LENGTH}
-            value={editor()?.name ?? ""}
-            onChange={(event) => editor.update((cur) => (cur ? { ...cur, name: event.value } : null))}
-            onSubmitEditing={() => void saveEditor()}
+            value={draft()}
+            onChange={(event) => draft.set(event.value)}
+            onSubmit={(event) => { draft.set(event.text); void saveEditor(); }}
           />
           {nameError() ? <Text class="text-xs text-destructive-foreground">{nameError()!}</Text> : null}
         </View>

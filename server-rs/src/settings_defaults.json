@@ -82,6 +82,7 @@
   "hiddenThreadTags": [],
   "hideTaggedThreads": false,
   "guestSharingEnabled": false,
+  "threadGroupsEnabled": false,
   "linkedEnvironmentsEnabled": false,
   "workflowsEnabled": false,
   "workflowSkippedRunsKept": 500,

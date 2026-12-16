@@ -48,7 +48,7 @@ export function BannerLane(props: BannerLaneProps = {}) {
     // ChatView: a local send/rewind/fork error shows ahead of the server's lastError, and only the server's carries a class and code.
     const local = threadLocalError(current.id);
     const error = local ?? current.error ?? null;
-    const errorSource = local !== null ? "local" : shell?.lastErrorAt ?? "server";
+    const errorSource = local !== null ? "local" : shell?.latestRunId ?? current.meta?.latestRunId ?? "server";
     return threadErrorAlert({
       error, errorClass: local === null ? shell?.lastErrorClass ?? null : null, errorCode: local === null ? shell?.lastErrorCode ?? null : null,
       limitRecoveryShown: limitRecoveryActive(shell),

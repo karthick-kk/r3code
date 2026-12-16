@@ -1,8 +1,22 @@
 # R3 Code release readiness
 
-This is a working release audit, not a release approval. The current bundle is a local development candidate and must not be published as a standalone installer yet.
+## macOS beta
 
-## Confirmed gaps
+R3 publishes beta builds for Apple silicon on [GitHub Releases](https://github.com/jasonkneen/r3code/releases).
+Use the disk image and checksum from the same release. A local development
+bundle is not a distribution build. The beta bundles R3's Rust server, not
+the official T3 server. It uses `~/.r3/server` for local server data. Back up
+that directory with the app stopped before upgrading: the first launch can
+migrate its database. Providers and local speech may require external tools;
+the speech worker needs Node.js 22 or later. The privacy policy is a draft and
+the [licensing review](../LICENSING.md) is ongoing.
+
+## Historical audit: 0.1.9
+
+The notes below document the November 2026 local development candidate, not
+the current beta. That candidate was not approved for distribution.
+
+## Confirmed gaps at the time of the 0.1.9 audit
 
 - The bundle builder can include the published T3 0.1.9 runtime, a native local-server supervisor and a pinned standalone Python runtime for the theme helper. Isolated supervisor and fake-host launcher tests cover private bootstrap creation, R3 client authentication, project and thread creation, locking and shutdown. The supervisor also accepts an existing owner-controlled, readable T3 directory without changing its permissions, while rejecting directories writable by others. Clean-machine startup, real providers, and runtime operation on migrated production-data copies have not been verified.
 - The bundle builder now uses `com.jasonkneen.r3code` as its macOS identifier. The existing NSH internal app id remains `com.example.t3ui` to preserve its storage path. The new bundle identifier can cause macOS to request permissions again; the resulting installed-app behavior has not been verified.

@@ -98,11 +98,15 @@ pub fn issue_attachment_asset_url(
     let parsed = crate::attachment_paths::parse_id(attachment_id).ok_or("Invalid attachment id")?;
     let path = crate::attachment_paths::find_by_id(directory, attachment_id)
         .ok_or("Attachment not found")?;
-    if !std::fs::metadata(&path).is_ok_and(|m| m.is_file()) {
+    if !std::fs::metadata(&path)
+        .is_ok_and(|m| m.is_file() && m.len() <= attachment_limit(attachment_id))
+    {
         return Err("Attachment not found");
     }
     let image_dimensions = if parsed.extension.is_none() {
-        read_attachment_file(directory, &path)
+        // Dimensions are optional. Never buffer a legacy asset beyond the
+        // image upload cap merely to mint its URL.
+        read_attachment_file_bounded(directory, &path, crate::attachment_store::MAX_IMAGE_BYTES)
             .ok()
             .and_then(|bytes| crate::image_dimensions::read(&bytes))
     } else {
@@ -719,6 +723,59 @@ async fn get_media_asset(
     let Ok(Ok((file, total))) = opened else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    let mut response = stream_file(file, total, headers, method).await;
+    if !response.status().is_success() {
+        return response;
+    }
+    let h = response.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(if claims.download.unwrap_or(false) {
+            "application/octet-stream"
+        } else {
+            media_mime(&extension(&path)).unwrap_or("application/octet-stream")
+        }),
+    );
+    h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(
+            if media_mime(&extension(&path))
+                .is_some_and(|mime| mime.starts_with("audio/") || mime.starts_with("video/"))
+                && !claims.download.unwrap_or(false)
+            {
+                "private, no-store"
+            } else {
+                "private, max-age=3600"
+            },
+        ),
+    );
+    h.insert(
+        "x-content-type-options",
+        HeaderValue::from_static("nosniff"),
+    );
+    if claims.download.unwrap_or(false) {
+        h.insert(header::CONTENT_DISPOSITION, content_disposition(name));
+        h.insert(
+            "content-security-policy",
+            HeaderValue::from_static("default-src 'none'; sandbox"),
+        );
+    } else if matches!(extension(&path).as_str(), "html" | "htm" | "svg") {
+        h.insert(
+            "content-security-policy",
+            HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'; sandbox"),
+        );
+    }
+    response
+}
+
+// Select the range on the already checked handle. Neither a full GET nor a
+// range spanning the entire file should allocate the representation in memory.
+async fn stream_file(
+    file: std::fs::File,
+    total: u64,
+    headers: &HeaderMap,
+    method: &Method,
+) -> Response {
     let mut file = tokio::fs::File::from_std(file);
     let mut status = StatusCode::OK;
     let mut content_range = None;
@@ -750,7 +807,7 @@ async fn get_media_asset(
         None => (0, total),
     };
     use tokio::io::{AsyncReadExt, AsyncSeekExt};
-    if file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
+    if start != 0 && file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
         return StatusCode::NOT_FOUND.into_response();
     }
     let stream =
@@ -766,7 +823,11 @@ async fn get_media_asset(
             buffer.truncate(n);
             Ok(Some((buffer, (file, remaining - n as u64))))
         });
-    let mut response = Response::new(Body::from_stream(stream));
+    let mut response = Response::new(if method == Method::HEAD {
+        Body::empty()
+    } else {
+        Body::from_stream(stream)
+    });
     *response.status_mut() = status;
     let h = response.headers_mut();
     h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
@@ -774,47 +835,10 @@ async fn get_media_asset(
         header::CONTENT_LENGTH,
         HeaderValue::from_str(&length.to_string()).unwrap(),
     );
-    h.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static(if claims.download.unwrap_or(false) {
-            "application/octet-stream"
-        } else {
-            media_mime(&extension(&path)).unwrap_or("application/octet-stream")
-        }),
-    );
-    h.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static(
-            if media_mime(&extension(&path))
-                .is_some_and(|mime| mime.starts_with("audio/") || mime.starts_with("video/"))
-                && !claims.download.unwrap_or(false)
-            {
-                "private, no-store"
-            } else {
-                "private, max-age=3600"
-            },
-        ),
-    );
-    h.insert(
-        "x-content-type-options",
-        HeaderValue::from_static("nosniff"),
-    );
     if let Some(value) = content_range {
         h.insert(
             header::CONTENT_RANGE,
             HeaderValue::from_str(&value).unwrap(),
-        );
-    }
-    if claims.download.unwrap_or(false) {
-        h.insert(header::CONTENT_DISPOSITION, content_disposition(name));
-        h.insert(
-            "content-security-policy",
-            HeaderValue::from_static("default-src 'none'; sandbox"),
-        );
-    } else if matches!(extension(&path).as_str(), "html" | "htm" | "svg") {
-        h.insert(
-            "content-security-policy",
-            HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'; sandbox"),
         );
     }
     response
@@ -1349,31 +1373,6 @@ async fn get_asset(
         && !claims.download.unwrap_or(false)
         && matches!(ext.as_str(), "html" | "htm");
     let directory = state.directory.clone();
-    let read_path = path.clone();
-    let bytes = tokio::task::spawn_blocking(move || {
-        read_attachment_file_bounded(
-            &directory,
-            &read_path,
-            if mcp_preview {
-                5 * 1024 * 1024 + 128 * 1024
-            } else {
-                100 * 1024 * 1024
-            },
-        )
-    })
-    .await
-    .unwrap_or_else(|_| Err(io::Error::other("attachment read task failed")));
-    let bytes = match bytes {
-        Ok(bytes) => bytes,
-        Err(error) if mcp_preview && error.kind() == io::ErrorKind::FileTooLarge => {
-            return (
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "MCP app is too large to preview.",
-            )
-                .into_response();
-        }
-        Err(_) => return StatusCode::NOT_FOUND.into_response(),
-    };
     let mime = claims
         .mime_type
         .as_deref()
@@ -1388,6 +1387,21 @@ async fn get_asset(
         .unwrap_or_else(|| "application/octet-stream".into());
     let download = claims.download.unwrap_or(false);
     if mcp_preview {
+        let bytes = match tokio::task::spawn_blocking(move || {
+            read_attachment_file_bounded(&directory, &path, 5 * 1024 * 1024 + 128 * 1024)
+        })
+        .await
+        {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(error)) if error.kind() == io::ErrorKind::FileTooLarge => {
+                return (
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "MCP app is too large to preview.",
+                )
+                    .into_response();
+            }
+            _ => return StatusCode::NOT_FOUND.into_response(),
+        };
         let html = crate::mcp_app_html::inject(&String::from_utf8_lossy(&bytes));
         let length = html.len();
         let mut response = Response::new(if method == Method::HEAD {
@@ -1425,52 +1439,20 @@ async fn get_asset(
         .as_deref()
         .or_else(|| path.file_name().and_then(|n| n.to_str()))
         .unwrap_or("attachment");
-    let total = bytes.len() as u64;
-    let range = if method == Method::GET && !request_headers.contains_key(header::IF_RANGE) {
-        request_headers
-            .get(header::RANGE)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| parse_byte_range(v, total))
-    } else {
-        None
+    let max_bytes = attachment_limit(&claims.attachment_id);
+    let read_path = path.clone();
+    let opened = tokio::task::spawn_blocking(move || {
+        open_attachment_file(&directory, &read_path, max_bytes)
+    })
+    .await;
+    let Ok(Ok((file, total))) = opened else {
+        return StatusCode::NOT_FOUND.into_response();
     };
-    let (status, start, end) = match range {
-        Some(Err(())) => {
-            let mut response = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
-            response.headers_mut().insert(
-                header::CONTENT_RANGE,
-                HeaderValue::from_str(&format!("bytes */{total}")).unwrap(),
-            );
-            response
-                .headers_mut()
-                .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-            return response;
-        }
-        Some(Ok((start, end))) => (
-            StatusCode::PARTIAL_CONTENT,
-            start as usize,
-            end as usize + 1,
-        ),
-        None => (StatusCode::OK, 0, bytes.len()),
-    };
-    let mut response = Response::new(if method == Method::HEAD {
-        Body::empty()
-    } else {
-        Body::from(bytes[start..end].to_vec())
-    });
-    *response.status_mut() = status;
-    let headers = response.headers_mut();
-    headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-    headers.insert(
-        header::CONTENT_LENGTH,
-        HeaderValue::from_str(&(end - start).to_string()).unwrap(),
-    );
-    if status == StatusCode::PARTIAL_CONTENT {
-        headers.insert(
-            header::CONTENT_RANGE,
-            HeaderValue::from_str(&format!("bytes {start}-{}/{total}", end - 1)).unwrap(),
-        );
+    let mut response = stream_file(file, total, &request_headers, &method).await;
+    if !response.status().is_success() {
+        return response;
     }
+    let headers = response.headers_mut();
     headers.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_str(&mime)
@@ -1512,11 +1494,16 @@ async fn get_asset(
     response
 }
 
-fn read_attachment_file(
-    directory: &std::path::Path,
-    path: &std::path::Path,
-) -> io::Result<Vec<u8>> {
-    read_attachment_file_bounded(directory, path, 100 * 1024 * 1024)
+const LEGACY_ASSET_LIMIT: u64 = 100 * 1024 * 1024;
+
+fn attachment_limit(id: &str) -> u64 {
+    // Only generic file IDs carry an extension. Preserve the old asset limit
+    // for images, including historical images without chat upload metadata.
+    if crate::attachment_paths::parse_id(id).is_some_and(|id| id.extension.is_some()) {
+        crate::attachment_store::MAX_DIRECT_FILE_BYTES
+    } else {
+        LEGACY_ASSET_LIMIT
+    }
 }
 
 fn read_attachment_file_bounded(
@@ -1524,6 +1511,23 @@ fn read_attachment_file_bounded(
     path: &std::path::Path,
     max_bytes: u64,
 ) -> io::Result<Vec<u8>> {
+    let (file, length) = open_attachment_file(directory, path, max_bytes)?;
+    let mut bytes = Vec::with_capacity(length as usize);
+    file.take(max_bytes + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::FileTooLarge,
+            "attachment too large",
+        ));
+    }
+    Ok(bytes)
+}
+
+fn open_attachment_file(
+    directory: &std::path::Path,
+    path: &std::path::Path,
+    max_bytes: u64,
+) -> io::Result<(std::fs::File, u64)> {
     let root = std::fs::canonicalize(directory)?;
     let link_meta = std::fs::symlink_metadata(path)?;
     let canonical = std::fs::canonicalize(path)?;
@@ -1538,7 +1542,7 @@ fn read_attachment_file_bounded(
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let file = options.open(path)?;
     let meta = file.metadata()?;
@@ -1554,15 +1558,7 @@ fn read_attachment_file_bounded(
             "attachment too large",
         ));
     }
-    let mut bytes = Vec::with_capacity(meta.len() as usize);
-    file.take(max_bytes + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > max_bytes {
-        return Err(io::Error::new(
-            io::ErrorKind::FileTooLarge,
-            "attachment too large",
-        ));
-    }
-    Ok(bytes)
+    Ok((file, meta.len()))
 }
 
 fn content_disposition(name: &str) -> HeaderValue {
@@ -2104,6 +2100,83 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sparse_two_gib_attachment_seeks_ranges_and_bounds_full_get_chunks() {
+        use futures_util::StreamExt;
+        use std::io::{Seek, SeekFrom, Write};
+
+        let dir = temp();
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = crate::attachment_paths::attachment_id("thread", Some("bin")).unwrap();
+        let mut file = std::fs::File::create(dir.join(format!("{id}.bin"))).unwrap();
+        let total = crate::attachment_store::MAX_DIRECT_FILE_BYTES;
+        file.seek(SeekFrom::Start(total - 4)).unwrap();
+        file.write_all(b"tail").unwrap();
+        let key = [21; 32];
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let issued = issue_attachment_asset_url(
+            &dir,
+            &key,
+            AttachmentAssetRequest {
+                attachment_id: &id,
+                file_name: Some("large.bin"),
+                mime_type: None,
+                inline: false,
+                render_intent: None,
+            },
+            now,
+        )
+        .unwrap();
+        let app = router(Arc::new(AssetState {
+            directory: dir.clone(),
+            state_directory: dir.join("state"),
+            signing_key: key,
+        }));
+        let request = |method, range: Option<&str>| {
+            let mut req = Request::builder().method(method).uri(&issued.relative_url);
+            if let Some(value) = range {
+                req = req.header(header::RANGE, value);
+            }
+            app.clone().oneshot(req.body(Body::empty()).unwrap())
+        };
+        let tail = request(Method::GET, Some("bytes=-4")).await.unwrap();
+        assert_eq!(tail.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            tail.headers()[header::CONTENT_RANGE],
+            "bytes 2147483644-2147483647/2147483648"
+        );
+        assert_eq!(tail.headers()[header::CONTENT_LENGTH], "4");
+        assert_eq!(to_bytes(tail.into_body(), 4).await.unwrap(), "tail");
+        let head = request(Method::HEAD, Some("bytes=-4")).await.unwrap();
+        assert_eq!(head.headers()[header::CONTENT_LENGTH], "2147483648");
+        assert!(to_bytes(head.into_body(), 0).await.unwrap().is_empty());
+        for range in [None, Some("bytes=0-")] {
+            let response = request(Method::GET, range).await.unwrap();
+            assert_eq!(response.headers()[header::CONTENT_LENGTH], "2147483648");
+            let first = response
+                .into_body()
+                .into_data_stream()
+                .next()
+                .await
+                .unwrap()
+                .unwrap();
+            assert!((1..=64 * 1024).contains(&first.len()));
+        }
+        let past = request(Method::GET, Some("bytes=2147483648-"))
+            .await
+            .unwrap();
+        assert_eq!(past.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(past.headers()[header::CONTENT_RANGE], "bytes */2147483648");
+        file.set_len(total + 1).unwrap();
+        let over = request(Method::GET, Some("bytes=0-1")).await.unwrap();
+        assert_eq!(over.status(), StatusCode::NOT_FOUND);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

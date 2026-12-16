@@ -87,7 +87,8 @@ where
                     if let Some(m)=message.as_object_mut(){m.remove("followsThreadSelection");}
                 }
                 update_message(&mut message,text,attachments,context,now);let id=message["id"].as_str().ok_or(rusqlite::Error::InvalidQuery)?.to_owned();
-                tx.execute("UPDATE orchestration_v2_projection_messages SET updated_at=?2,payload_json=?3 WHERE message_id=?1",params![id,now,message.to_string()])?;planned.push(("message.updated",message));
+                let search_text = crate::message_search_text::readable_search_text(text);
+                tx.execute("UPDATE orchestration_v2_projection_messages SET updated_at=?2,payload_json=?3,search_text=?4 WHERE message_id=?1",params![id,now,message.to_string(),search_text])?;planned.push(("message.updated",message));
                 let raw:Option<String>=tx.query_row("SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE thread_id=?1 AND type='user_message' AND json_extract(payload_json,'$.messageId')=?2 ORDER BY ordinal LIMIT 1",params![thread_id,id],|r|r.get(0)).optional()?;
                 if let Some(raw)=raw {let mut item:Value=serde_json::from_str(&raw).map_err(|_|rusqlite::Error::InvalidQuery)?;update_message(&mut item,text,attachments,context,now);tx.execute("UPDATE orchestration_v2_projection_turn_items SET updated_at=?2,payload_json=?3 WHERE turn_item_id=?1",params![item["id"].as_str(),now,item.to_string()])?;planned.push(("turn-item.updated",item));}
             }

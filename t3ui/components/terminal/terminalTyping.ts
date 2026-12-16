@@ -12,10 +12,10 @@ import { TYPE_TO_FOCUS_KEYS } from "../composer/composerFocusRedirect";
 /** True while typing is meant for the drawer's terminal. */
 export const drawerTypingWanted = signal(false);
 
-let sink: ((data: string) => void) | null = null;
+let sink: ((data: string, key: string) => void) | null = null;
 
 /** The active drawer terminal registers where forwarded keys go. Returns the unregister function. */
-export function setTerminalTypeSink(write: (data: string) => void): () => void {
+export function setTerminalTypeSink(write: (data: string, key: string) => void): () => void {
   sink = write;
   return () => { if (sink === write) sink = null; };
 }
@@ -34,9 +34,12 @@ export const TERMINAL_KEYS: Readonly<Record<string, string>> = {
 export function bindTerminalTyping(): () => void {
   const removers: (() => void)[] = [];
   const bind = (keystroke: string, data: string) => {
-    try { removers.push(keymap.bind(keystroke, () => { sink?.(data); }, { when: "notEditing", repeat: true })); } catch { /* reserved */ }
+    try { removers.push(keymap.bind(keystroke, () => { sink?.(data, keystroke); }, { when: "notEditing", repeat: true })); } catch { /* reserved */ }
   };
   for (const { keystroke, text } of TYPE_TO_FOCUS_KEYS) bind(keystroke, text);
   for (const [keystroke, data] of Object.entries(TERMINAL_KEYS)) bind(keystroke, data);
+  // Only the app-focus fallback. A focused WebView handles the shortcut and query editing itself.
+  bind("cmd+f", "");
+  bind("shift+enter", "");
   return () => { for (const remove of removers) remove(); };
 }

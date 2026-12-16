@@ -13,6 +13,15 @@ class RebuildThemeTest(unittest.TestCase):
     def test_default_host_source_uses_the_patched_tree_as_its_cache_key(self):
         self.assertEqual(DEFAULT_HOST_SOURCE.name, prepare_nsh_host.PATCHED_TREE)
 
+    def test_range_read_overlay_follows_the_production_host_patch(self):
+        overlays = prepare_nsh_host.OVERLAYS
+        self.assertEqual(
+            [p.name for p in overlays[:2]],
+            ["production-nsh-v0.4.0.patch", "0026-fs-read-file-range.patch"],
+        )
+        for overlay in overlays:
+            self.assertTrue(overlay.is_file(), overlay)
+
     def test_prepared_host_rejects_edits_to_the_pinned_tree(self):
         with tempfile.TemporaryDirectory() as temporary:
             checkout = Path(temporary)

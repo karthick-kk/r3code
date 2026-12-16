@@ -1,5 +1,6 @@
 import { expect, test } from "nsh/test";
-import { attachPullRequest, attachedPullRequests, extraContextMarker, inlineContextIds, pullRequestContextRecord, pullRequestMarker, replyPrompt, sendExtrasFor, settleSendContext, textWithMarkers, type ResponseContextRecord } from "./contextChips";
+import { fileReviewCommentRecord } from "../files/fileComments";
+import { attachExtraContext, attachPullRequest, attachedPullRequests, extraContextMarker, inlineContextIds, pullRequestContextRecord, pullRequestMarker, replyPrompt, sendContextFor, sendExtrasFor, settleSendContext, textWithMarkers, type ResponseContextRecord } from "./contextChips";
 
 const pr = { number: 12, title: "Fix login", url: "https://github.com/o/r/pull/12", headBranch: "fix", baseBranch: "main", state: "open" as const, isDraft: false };
 
@@ -36,4 +37,45 @@ test("deleting the token drops the reference from the send", () => {
   const record = pullRequestContextRecord(pr);
   expect(settleSendContext("t2", "review please", new Set([record.contextId]))).toBe("");
   expect(attachedPullRequests("t2")).toEqual([]);
+});
+
+test("normal dispatch and the side chat context carry the same file review and PR exactly once", async () => {
+  const store = await import("../../store");
+  const id = "thread:quoted-send";
+  const time = new Date().toISOString();
+  const commands: unknown[] = [];
+  store.setRequestBackendForTest(async (method, payload) => {
+    if (method === "orchestration.dispatchCommand") commands.push(payload);
+    return {};
+  });
+  try {
+    store.setBackendStatusForTest("connected");
+    store.applyConfigEventForTest({ type: "snapshot", config: { providers: [
+      { instanceId: "codex", driver: "codex", displayName: "Codex", models: [{ slug: "gpt-6.1-sol", name: "GPT" }] },
+    ] } });
+    store.applyShellEventForTest({ kind: "snapshot", snapshot: {
+      projects: [{ id: "p", title: "Demo", workspaceRoot: "/demo", createdAt: time, updatedAt: time }],
+      threads: [{ id, projectId: "p", title: "Demo", creationSource: "web", providerInstanceId: "codex",
+        modelSelection: { instanceId: "codex", model: "gpt-6.1-sol" }, status: "completed", createdAt: time, updatedAt: time }],
+    } });
+    store.openThreadById(id);
+    store.setSelectedModel("codex", "gpt-6.1-sol");
+    const quote = fileReviewCommentRecord({ id: "exact", startLine: 1, endLine: 2, text: "  Here  " }, "src/a.ts", "  x\r\ny  \n");
+    const reference = pullRequestContextRecord(pr);
+    attachExtraContext(id, quote, true);
+    attachPullRequest(id, pr);
+    const draft = "Explain " + extraContextMarker(quote) + " please";
+    store.setComposerDraft(draft);
+    const text = textWithMarkers(draft, settleSendContext(id, draft, inlineContextIds));
+    const context = { version: 1, records: [reference, quote] };
+    expect(text).toBe(draft + " " + pullRequestMarker(reference));
+    expect(sendContextFor(id, text)).toEqual(context);
+    expect(sendContextFor(id, "no markers")).toBe(undefined);
+    store.sendDraft({ text });
+    expect(commands).toHaveLength(1);
+    expect(commands[0]).toMatchObject({ type: "message.dispatch", text, context });
+    expect(store.threadMessages().find((item) => item.role === "user")?.context).toEqual(context);
+  } finally {
+    store.setRequestBackendForTest(null);
+  }
 });

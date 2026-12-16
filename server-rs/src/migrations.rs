@@ -1,11 +1,10 @@
 //! Transactional migration runner primitives.
 //!
 //! This module owns the migration ledger and per-migration transaction boundary.
-//! Callers provide schema/data changes; this is not the production 89-migration
-//! DDL manifest and must not be treated as one.
+//! The ported runner supplies the schema and data changes for the historical manifest.
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 
-use crate::migration_history::{self, MANIFEST};
+use crate::migration_history::{self, LATEST_MIGRATION_ID, MANIFEST};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MigrationWarning {
@@ -197,16 +196,16 @@ pub fn run_initial_migrations(db: &mut Connection) -> Result<MigrationReport, Mi
     })
 }
 
-/// Apply the currently ported contiguous history through migration 119.
+/// Apply the currently ported contiguous history through the manifest head.
 pub fn run_ported_migrations(db: &mut Connection) -> Result<MigrationReport, MigrationError> {
-    run_ported_migrations_to(db, 119)
+    run_ported_migrations_to(db, LATEST_MIGRATION_ID)
 }
 
 pub fn run_ported_migrations_to(
     db: &mut Connection,
     target: i64,
 ) -> Result<MigrationReport, MigrationError> {
-    if !(55..=119).contains(&target) {
+    if !(55..=LATEST_MIGRATION_ID).contains(&target) {
         return Err(MigrationError::Sql("unsupported migration target".into()));
     }
     let first = run_initial_migrations(db)?;
@@ -243,6 +242,8 @@ pub fn run_ported_migrations_to(
             crate::migration_090_102::apply_migration_090_102(tx, id)
         } else if (103..=119).contains(&id) {
             crate::migration_103_119::apply_migration_103_119(tx, id)
+        } else if (120..=135).contains(&id) {
+            crate::migration_120_135::apply_migration_120_135(tx, id)
         } else {
             crate::migration_steps::apply_migration_step(tx, id)
         }
@@ -291,10 +292,11 @@ mod tests {
         }
     }
     #[test]
-    fn ported_history_runs_through_119_and_resumes() {
+    fn ported_history_runs_through_135_and_resumes() {
         let mut db = Connection::open_in_memory().unwrap();
         let report = run_ported_migrations(&mut db).unwrap();
-        assert_eq!(report.applied.len(), 119);
+        assert_eq!(report.applied.len(), 135);
+        assert!(report.warnings.is_empty());
         assert!(run_ported_migrations(&mut db).unwrap().applied.is_empty());
         assert_eq!(
             db.query_row(
@@ -303,7 +305,7 @@ mod tests {
                 |r| r.get::<_, i64>(0)
             )
             .unwrap(),
-            119
+            135
         );
     }
     #[test]

@@ -1,6 +1,6 @@
 [package]
 name = "t3code-server"
-version = "0.1.0"
+version = "0.1.12"
 edition = "2021"
 publish = false
 # R3-authored server code: AGPL-3.0-only. T3 Code-derived material inside this

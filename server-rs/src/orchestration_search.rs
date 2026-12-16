@@ -85,6 +85,10 @@ pub fn search(db: &Connection, input: &Value, snapshot: Option<&Value>) -> Resul
                     .and_then(Value::as_str)
                     .is_some_and(|s| s < before)
                 && t.get("archivedAt").is_none_or(Value::is_null)
+                && t.get("deletedAt").is_none_or(Value::is_null)
+                && !t.get("delegatedFrom").is_some_and(Value::is_object)
+                && t.pointer("/handoff/state").and_then(Value::as_str) != Some("departed")
+                && t.pointer("/lineage/workflowStep").and_then(Value::as_bool) != Some(true)
                 && t.pointer("/lineage/relationshipToParent")
                     .and_then(Value::as_str)
                     != Some("subagent")
@@ -178,6 +182,30 @@ pub fn search(db: &Connection, input: &Value, snapshot: Option<&Value>) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn migration_130_hidden_threads_are_also_excluded_from_older_titles() {
+        let db = Connection::open_in_memory().unwrap();
+        let mut threads = vec![
+            json!({"deletedAt":"now"}),
+            json!({"lineage":{"workflowStep":true}}),
+            json!({"handoff":{"state":"departed"}}),
+            json!({"delegatedFrom":{}}),
+        ];
+        for thread in &mut threads {
+            thread["title"] = json!("Release");
+            thread["settledOverride"] = json!("settled");
+            thread["settledAt"] = json!("2020");
+        }
+        let snapshot = json!({"snapshotSequence":42,"threads":threads,"projects":[]});
+        let result = search(
+            &db,
+            &json!({"query":"release","titlesOnly":true,"olderSettledBefore":"2023"}),
+            Some(&snapshot),
+        )
+        .unwrap();
+        assert_eq!(result["threads"], json!([]));
+    }
+
     #[test]
     fn titles_only_returns_older_rows_and_sequence() {
         let db = Connection::open_in_memory().unwrap();

@@ -338,7 +338,7 @@ export function openMarkdownLink(href: string) {
       if (issuesSupported(envId)) {
         const target = resolveIssueLinkTarget({
           url: link.url,
-          projects: allProjects(),
+          projects: allProjects().map(({ id }) => ({ id })),
           ...(thread?.projectId ? { preferredProjectId: thread.projectId } : {}),
           trackers: cachedIssueTrackersSnapshot(envId),
         });

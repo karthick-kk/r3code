@@ -10,9 +10,13 @@ use axum::{
     Json, Router,
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -302,7 +306,7 @@ async fn probe_local_speech() -> Option<Vec<Value>> {
         .args([
             "--input-type=module",
             "-e",
-            "const m = await import(process.env.T3_SPEECH_MODULE || 'transcribe-cpp'); const devices = typeof m.getAvailableBackends === 'function' ? m.getAvailableBackends().filter(d => d && (d.deviceType === 'gpu' || d.deviceType === 'igpu')).map(d => ({ id: JSON.stringify([d.kind, d.deviceId ?? d.name]), name: d.description || d.name })) : []; process.stdout.write(JSON.stringify({ gpuDevices: devices }));",
+            "const m = await import(process.env.T3_SPEECH_MODULE || 'transcribe-cpp'); if (typeof m.TranscribeModel?.load !== 'function') process.exit(1); const devices = typeof m.getAvailableBackends === 'function' ? m.getAvailableBackends().filter(d => d && (d.deviceType === 'gpu' || d.deviceType === 'igpu')).map(d => ({ id: JSON.stringify([d.kind, d.deviceId ?? d.name]), name: d.description || d.name })) : []; process.stdout.write(JSON.stringify({ gpuDevices: devices }));",
         ])
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
@@ -317,12 +321,8 @@ async fn probe_local_speech() -> Option<Vec<Value>> {
     if !output.status.success() {
         return None;
     }
-    let parsed = serde_json::from_slice::<Value>(&output.stdout).ok();
-    let mut devices = parsed
-        .as_ref()
-        .and_then(|v| v["gpuDevices"].as_array())
-        .cloned()
-        .unwrap_or_default();
+    let parsed = serde_json::from_slice::<Value>(&output.stdout).ok()?;
+    let mut devices = parsed["gpuDevices"].as_array()?.clone();
     if devices.is_empty() {
         devices = discover_gpu_devices_fallback().await;
     }
@@ -333,6 +333,10 @@ async fn compute_status(state: &VoiceState) -> Value {
         return unavailable_status();
     };
     let settings = state.settings.snapshot();
+    local_speech_status(&settings, gpu_devices, selected_path(state).await.is_some())
+}
+
+fn local_speech_status(settings: &Value, gpu_devices: Vec<Value>, ready: bool) -> Value {
     let id = settings["speechModelId"].as_str().unwrap_or("");
     let catalog: Value = serde_json::from_str(include_str!("../data/speech-catalog.json")).unwrap();
     let Some(model) = catalog["models"]
@@ -343,7 +347,6 @@ async fn compute_status(state: &VoiceState) -> Value {
     else {
         return unavailable_status();
     };
-    let ready = selected_path(state).await.is_some();
     let acceleration = settings["speechAcceleration"].as_str().unwrap_or("auto");
     let benchmark_tier =
         if acceleration == "cpu" || (acceleration == "auto" && gpu_devices.is_empty()) {
@@ -359,6 +362,7 @@ async fn compute_status(state: &VoiceState) -> Value {
         "size": model["size"],
         "supportsStreaming": model["supportsStreaming"].as_bool().unwrap_or(false),
         "supportsBufferedStreaming": true,
+        "supportsStreamPcm16": true,
         "supportsModelLinking": true,
         "supportsTranslation": model["supportsTranslation"],
         "languages": model["languages"],
@@ -637,8 +641,7 @@ async fn local_transcribe(
         return local_error("speech_unavailable");
     };
     let offset = 4 + u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
-    let options_json: Value = serde_json::from_slice(&bytes[4..offset]).unwrap_or_else(|_| json!({}));
-    let filter_silence = options_json["speechSilenceFiltering"].as_bool().unwrap_or(true);
+    let filter_silence = options.speech_silence_filtering;
     let vad_path = if filter_silence {
         acquire_silence_model(&state).await
     } else {
@@ -895,6 +898,10 @@ fn validate_custom_words(words: &[CustomWord]) -> bool {
 }
 
 fn apply_custom_word_aliases(text: &str, words: &[CustomWord]) -> String {
+    if words.is_empty() || text.is_empty() {
+        return text.to_owned();
+    }
+    // Marks and connector punctuation count as part of a dictionary word.
     let dictionary_word = regex::Regex::new(r"^[\p{L}\p{M}\p{N}\p{Pc}]$").unwrap();
     let mut spellings: Vec<(&str, &str)> = words
         .iter()
@@ -905,15 +912,19 @@ fn apply_custom_word_aliases(text: &str, words: &[CustomWord]) -> String {
         })
         .collect();
     spellings.sort_by_key(|(s, _)| std::cmp::Reverse(s.len()));
-    if spellings.is_empty() {
-        return text.to_owned();
-    }
     let pattern = spellings
         .iter()
         .map(|(s, _)| regex::escape(s))
         .collect::<Vec<_>>()
         .join("|");
-    let re = regex::Regex::new(&format!(r"(?i)({pattern})")).unwrap();
+    let Ok(re) = regex::Regex::new(&format!(r"(?i)({pattern})")) else {
+        // A large case-folded dictionary can exceed the regex compiler's size limit.
+        return text.to_owned();
+    };
+    let lookup: HashMap<_, _> = spellings
+        .iter()
+        .map(|(s, term)| (s.to_lowercase(), *term))
+        .collect();
     let mut out = String::new();
     let mut pos = 0;
     for m in re.find_iter(text) {
@@ -926,11 +937,7 @@ fn apply_custom_word_aliases(text: &str, words: &[CustomWord]) -> String {
         }
         out.push_str(&text[pos..m.start()]);
         let matched = m.as_str().to_lowercase();
-        let replacement = spellings
-            .iter()
-            .find(|(s, _)| s.to_lowercase() == matched)
-            .map(|(_, term)| *term)
-            .unwrap_or(m.as_str());
+        let replacement = lookup.get(&matched).copied().unwrap_or(m.as_str());
         out.push_str(replacement);
         pos = m.end();
     }
@@ -1155,105 +1162,104 @@ async fn post_process(
     }
 }
 
-const SPEECH_MAX_OPTIONS_BYTES: usize = 128_000;
+const SPEECH_MAX_OPTIONS_BYTES: usize = 300_000;
 const SPEECH_STREAM_MAX_CHUNK_BYTES: usize = 16_000 * 4;
-const SPEECH_MAX_STREAM_BYTES: usize = 16_000 * 4 * 5 * 60;
+const STREAM_REPLY_LIMIT: usize = 1024 * 1024;
+const STREAM_IDLE: Duration = Duration::from_secs(15);
+const STREAM_STALLED: Duration = Duration::from_secs(120);
+const STREAM_FAILED: &str = "Live transcription failed. Please try recording again.";
 
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "camelCase")]
-enum SpeechStreamCommand {
-    Start { options: StreamTranscriptionOptions },
-    Finish,
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+enum SpeechAudioEncoding {
+    #[default]
+    Float32,
+    Pcm16,
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct StreamTranscriptionOptions {
-    speech_language: String,
-    speech_translate_to_english: bool,
-    speech_custom_words: Vec<CustomWord>,
-    speech_remove_filler_words: bool,
-    #[serde(default)]
-    speech_correction_word: Option<String>,
-    #[serde(default = "default_true")]
-    speech_silence_filtering: bool,
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+enum SpeechStreamCommand {
+    Start {
+        options: voice_transcribe::Options,
+        #[serde(default)]
+        audio_encoding: SpeechAudioEncoding,
+        #[serde(default = "default_true")]
+        partial_text: bool,
+    },
+    Finish,
 }
 
 fn default_true() -> bool {
     true
 }
 
-fn validate_stream_options(options: &StreamTranscriptionOptions) -> bool {
-    (2..=16).contains(&options.speech_language.chars().count())
-        && options
-            .speech_correction_word
-            .as_ref()
-            .is_none_or(|s| s.chars().count() <= 50)
-        && validate_custom_words(&options.speech_custom_words)
-}
-
-fn stream_native_options(options: &StreamTranscriptionOptions) -> Value {
-    let mut result = json!({ "timestamps": "none" });
-    if options.speech_language != "auto" {
-        result["language"] = json!(options.speech_language);
+fn stream_command(text: &str) -> Result<SpeechStreamCommand, &'static str> {
+    if text.len() > SPEECH_MAX_OPTIONS_BYTES {
+        return Err("Invalid speech stream command.");
     }
-    if options.speech_translate_to_english && options.speech_language != "en" {
-        result["task"] = json!("translate");
-        result["targetLanguage"] = json!("en");
-    } else if !options.speech_custom_words.is_empty() {
-        result["vocabulary"] = json!(options
-            .speech_custom_words
-            .iter()
-            .map(|w| &w.term)
-            .collect::<Vec<_>>());
+    serde_json::from_str(text).map_err(|_| STREAM_FAILED)
+}
+
+impl SpeechAudioEncoding {
+    // The cap applies to wire bytes, not widened samples. The worker always
+    // receives 16 kHz mono Float32 LE, regardless of the client's encoding.
+    fn decode<'a>(&self, bytes: &'a [u8]) -> Result<Cow<'a, [u8]>, &'static str> {
+        if bytes.len() > SPEECH_STREAM_MAX_CHUNK_BYTES {
+            return Err("Speech audio chunk is too large.");
+        }
+        if bytes.is_empty() {
+            return Err(STREAM_FAILED);
+        }
+        match self {
+            Self::Float32 if bytes.len().is_multiple_of(4) => {
+                if !bytes.chunks_exact(4).all(|chunk| {
+                    let sample = f32::from_le_bytes(chunk.try_into().unwrap());
+                    sample.is_finite() && (-1.0..=1.0).contains(&sample)
+                }) {
+                    return Err(STREAM_FAILED);
+                }
+                Ok(Cow::Borrowed(bytes))
+            }
+            Self::Pcm16 if bytes.len().is_multiple_of(2) => {
+                let mut widened = Vec::with_capacity(bytes.len() * 2);
+                for chunk in bytes.chunks_exact(2) {
+                    let sample = i16::from_le_bytes(chunk.try_into().unwrap()) as f32 / 32768.0;
+                    widened.extend_from_slice(&sample.to_le_bytes());
+                }
+                Ok(Cow::Owned(widened))
+            }
+            _ => Err(STREAM_FAILED),
+        }
     }
-    result
-}
-
-fn validate_pcm_chunk(bytes: &[u8]) -> bool {
-    !bytes.is_empty()
-        && bytes.len() <= SPEECH_STREAM_MAX_CHUNK_BYTES
-        && bytes.len().is_multiple_of(4)
-        && bytes.chunks_exact(4).all(|chunk| {
-            let sample = f32::from_le_bytes(chunk.try_into().unwrap());
-            sample.is_finite() && (-1.0..=1.0).contains(&sample)
-        })
-}
-
-async fn send_ws_error(socket: &mut WebSocket, message: &str) {
-    let _ = socket
-        .send(Message::Text(
-            json!({ "type": "error", "message": message })
-                .to_string()
-                .into(),
-        ))
-        .await;
-    let _ = socket
-        .send(Message::Close(Some(CloseFrame {
-            code: 1008,
-            reason: "Speech stream ended".into(),
-        })))
-        .await;
 }
 
 struct StreamWorker {
-    child: tokio::process::Child,
+    _child: tokio::process::Child,
     stdin: tokio::process::ChildStdin,
     stdout: BufReader<tokio::process::ChildStdout>,
 }
 
 impl StreamWorker {
-    async fn spawn(model_path: &std::path::Path, acceleration: &str) -> Result<Self, ()> {
+    async fn spawn(
+        model_path: &std::path::Path,
+        acceleration: &str,
+        speech_module: Option<String>,
+    ) -> Result<Self, ()> {
         let mut cmd = tokio::process::Command::new(resolve_node_executable());
         cmd.arg("--input-type=module")
             .arg("-e")
             .arg(include_str!("speech_worker.mjs"))
-            .arg("--stream")
+            .args(["--", "--stream"])
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
             .kill_on_drop(true);
-        if let Some(speech_module) = resolve_speech_module() {
+        if let Some(speech_module) = speech_module {
             cmd.env("T3_SPEECH_MODULE", speech_module);
         }
         if acceleration == "cpu" {
@@ -1263,20 +1269,17 @@ impl StreamWorker {
         let stdin = child.stdin.take().ok_or(())?;
         let stdout = BufReader::new(child.stdout.take().ok_or(())?);
         let mut worker = Self {
-            child,
+            _child: child,
             stdin,
             stdout,
         };
-        let reply = worker
+        worker
             .request(&json!({
                 "kind": "load",
                 "path": model_path,
                 "acceleration": acceleration,
             }))
             .await?;
-        if reply["ok"] != true {
-            return Err(());
-        }
         Ok(worker)
     }
 
@@ -1285,18 +1288,16 @@ impl StreamWorker {
         line.push(b'\n');
         self.stdin.write_all(&line).await.map_err(|_| ())?;
         self.stdin.flush().await.map_err(|_| ())?;
-        let mut response = String::new();
-        let read = tokio::time::timeout(
-            Duration::from_secs(180),
-            self.stdout.read_line(&mut response),
-        )
-        .await
-        .map_err(|_| ())?
-        .map_err(|_| ())?;
-        if read == 0 {
+        let mut response = Vec::new();
+        (&mut self.stdout)
+            .take(STREAM_REPLY_LIMIT as u64 + 1)
+            .read_until(b'\n', &mut response)
+            .await
+            .map_err(|_| ())?;
+        if response.len() > STREAM_REPLY_LIMIT || !response.ends_with(b"\n") {
             return Err(());
         }
-        let parsed: Value = serde_json::from_str(response.trim()).map_err(|_| ())?;
+        let parsed: Value = serde_json::from_slice(&response).map_err(|_| ())?;
         if parsed["ok"] != true {
             return Err(());
         }
@@ -1375,181 +1376,170 @@ async fn ws_voice(
     let Ok(ws) = ws else {
         return StatusCode::UPGRADE_REQUIRED.into_response();
     };
-    ws.on_upgrade(move |socket| run_speech_socket(socket, state))
+    speech_socket(ws, move |filter_silence| async move {
+        let model_path = selected_path(&state).await.ok_or(())?;
+        let settings = state.settings.snapshot();
+        let acceleration = settings["speechAcceleration"].as_str().unwrap_or("auto");
+        let worker =
+            StreamWorker::spawn(&model_path, acceleration, resolve_speech_module()).await?;
+        let vad_path = if filter_silence {
+            acquire_silence_model(&state).await
+        } else {
+            None
+        };
+        Ok((worker, vad_path))
+    })
 }
 
-async fn run_speech_socket(mut socket: WebSocket, state: VoiceState) {
-    let mut worker: Option<StreamWorker> = None;
-    let mut active_options: Option<(StreamTranscriptionOptions, voice_transcribe::Options)> = None;
-    let mut total_bytes: usize = 0;
+type StreamSetup = Result<(StreamWorker, Option<PathBuf>), ()>;
 
-    let result = tokio::time::timeout(Duration::from_secs(600), async {
-        while let Some(Ok(msg)) = socket.recv().await {
-            match msg {
-                Message::Text(text) => {
-                    if text.len() > SPEECH_MAX_OPTIONS_BYTES {
-                        send_ws_error(&mut socket, "Invalid speech stream command.").await;
-                        break;
-                    }
-                    let Ok(cmd) = serde_json::from_str::<SpeechStreamCommand>(&text) else {
-                        send_ws_error(&mut socket, "Live transcription failed. Please try recording again.").await;
-                        break;
-                    };
-                    match cmd {
-                        SpeechStreamCommand::Start { options } => {
-                            if worker.is_some() {
-                                send_ws_error(&mut socket, "Speech stream already started.").await;
-                                break;
-                            }
-                            if !validate_stream_options(&options) {
-                                send_ws_error(&mut socket, "Live transcription failed. Please try recording again.").await;
-                                break;
-                            }
-                            let Ok(vt_opts) = serde_json::from_str::<voice_transcribe::Options>(
-                                &serde_json::to_string(&json!({
-                                    "speechLanguage": options.speech_language,
-                                    "speechTranslateToEnglish": options.speech_translate_to_english,
-                                    "speechCustomWords": options.speech_custom_words.iter().map(|w| json!({"term": w.term, "aliases": w.aliases})).collect::<Vec<_>>(),
-                                    "speechRemoveFillerWords": options.speech_remove_filler_words,
-                                    "speechCorrectionWord": options.speech_correction_word,
-                                    "speechSilenceFiltering": options.speech_silence_filtering,
-                                })).unwrap(),
-                            ) else {
-                                send_ws_error(&mut socket, "Live transcription failed. Please try recording again.").await;
-                                break;
-                            };
-                            let Some(model_path) = selected_path(&state).await else {
-                                send_ws_error(&mut socket, "Live transcription failed. Please try recording again.").await;
-                                break;
-                            };
-                            let settings = state.settings.snapshot();
-                            let acceleration = settings["speechAcceleration"].as_str().unwrap_or("auto");
-                            let Ok(mut spawned) = StreamWorker::spawn(&model_path, acceleration).await else {
-                                send_ws_error(&mut socket, "Live transcription failed. Please try recording again.").await;
-                                break;
-                            };
-                            let vad_path = if options.speech_silence_filtering {
-                                acquire_silence_model(&state).await
-                            } else {
-                                None
-                            };
-                            let mut begin_payload = json!({
-                                "kind": "begin",
-                                "options": stream_native_options(&options),
-                                "filterSilence": options.speech_silence_filtering,
-                            });
-                            if let Some(vad) = &vad_path {
-                                begin_payload["vadPath"] = json!(vad);
-                            }
-                            if spawned.request(&begin_payload).await.is_err() {
-                                let _ = spawned.child.kill().await;
-                                send_ws_error(&mut socket, "Live transcription failed. Please try recording again.").await;
-                                break;
-                            }
-                            worker = Some(spawned);
-                            active_options = Some((options, vt_opts));
-                            if socket
-                                .send(Message::Text(json!({ "type": "ready" }).to_string().into()))
-                                .await
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                        SpeechStreamCommand::Finish => {
-                            let (Some(mut w), Some((_, vt_opts))) = (worker.take(), active_options.take()) else {
-                                send_ws_error(&mut socket, "Start speech transcription before finishing.").await;
-                                break;
-                            };
-                            let finished = w.request(&json!({ "kind": "finish" })).await;
-                            let _ = w.child.kill().await;
-                            let Ok(reply) = finished else {
-                                send_ws_error(&mut socket, "Live transcription failed. Please try recording again.").await;
-                                break;
-                            };
-                            let raw_text = reply["text"].as_str().unwrap_or("");
-                            let final_text = voice_transcribe::postprocess(raw_text, &vt_opts);
-                            let _ = socket
-                                .send(Message::Text(
-                                    json!({ "type": "finished", "text": final_text })
-                                        .to_string()
-                                        .into(),
-                                ))
-                                .await;
-                            let _ = socket
-                                .send(Message::Close(Some(CloseFrame {
-                                    code: 1000,
-                                    reason: "".into(),
-                                })))
-                                .await;
-                            break;
-                        }
-                    }
-                }
-                Message::Binary(bytes) => {
-                    if bytes.len() > SPEECH_STREAM_MAX_CHUNK_BYTES {
-                        send_ws_error(&mut socket, "Speech audio chunk is too large.").await;
-                        break;
-                    }
-                    let (Some(w), Some((stream_opts, _))) = (worker.as_mut(), active_options.as_ref()) else {
-                        send_ws_error(&mut socket, "Start speech transcription before sending audio.").await;
-                        break;
-                    };
-                    if total_bytes + bytes.len() > SPEECH_MAX_STREAM_BYTES || !validate_pcm_chunk(&bytes) {
-                        send_ws_error(&mut socket, "Live transcription failed. Please try recording again.").await;
-                        break;
-                    }
-                    total_bytes += bytes.len();
-                    let Ok(reply) = w
-                        .request(&json!({
-                            "kind": "feed",
-                            "pcm": STANDARD.encode(&bytes),
-                        }))
-                        .await
-                    else {
-                        send_ws_error(&mut socket, "Live transcription failed. Please try recording again.").await;
-                        break;
-                    };
-                    let revision = reply["revision"].as_u64().unwrap_or(0);
-                    let text_value = if let Some(obj) = reply["text"].as_object() {
-                        let committed = obj.get("committed").and_then(Value::as_str).unwrap_or("");
-                        let tentative = obj.get("tentative").and_then(Value::as_str).unwrap_or("");
-                        json!({
-                            "committed": apply_custom_word_aliases(committed, &stream_opts.speech_custom_words),
-                            "tentative": apply_custom_word_aliases(tentative, &stream_opts.speech_custom_words),
-                        })
-                    } else {
-                        Value::Null
-                    };
-                    if socket
-                        .send(Message::Text(
-                            json!({
-                                "type": "update",
-                                "revision": revision,
-                                "text": text_value,
-                            })
-                            .to_string()
-                            .into(),
-                        ))
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
+fn speech_socket<F>(ws: WebSocketUpgrade, open: impl FnOnce(bool) -> F + Send + 'static) -> Response
+where
+    F: Future<Output = StreamSetup> + Send + 'static,
+{
+    // Bound fragmented messages too. Allow one byte over the command limit
+    // through to the protocol error handler before falling back to transport close.
+    ws.max_message_size(SPEECH_MAX_OPTIONS_BYTES + 1)
+        .max_frame_size(SPEECH_MAX_OPTIONS_BYTES + 1)
+        .on_upgrade(move |socket| run_speech_socket(socket, open))
+}
+
+fn stream_update(
+    reply: &Value,
+    partial_text: bool,
+    options: &voice_transcribe::Options,
+) -> Result<Value, &'static str> {
+    let revision = reply["revision"].as_u64().ok_or(STREAM_FAILED)?;
+    let text = if partial_text && !reply["text"].is_null() {
+        let committed = reply["text"]["committed"].as_str().ok_or(STREAM_FAILED)?;
+        let tentative = reply["text"]["tentative"].as_str().ok_or(STREAM_FAILED)?;
+        json!({
+            "committed": apply_custom_word_aliases(committed, &options.speech_custom_words),
+            "tentative": apply_custom_word_aliases(tentative, &options.speech_custom_words),
+        })
+    } else {
+        Value::Null
+    };
+    Ok(json!({"type": "update", "revision": revision, "text": text}))
+}
+
+async fn run_speech_socket<F>(socket: WebSocket, open: impl FnOnce(bool) -> F)
+where
+    F: Future<Output = StreamSetup>,
+{
+    let (mut writer, mut reader) = socket.split();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+    // Read ahead only within the send window. Racing the reader with inference
+    // lets a disconnect drop the kill-on-drop worker, even mid-request.
+    let read = async {
+        while let Some(Ok(frame)) = reader.next().await {
+            match frame {
                 Message::Close(_) => break,
-                _ => {}
+                Message::Ping(_) | Message::Pong(_) => continue,
+                _ => {
+                    if tx.send(frame).await.is_err() {
+                        break;
+                    }
+                }
             }
         }
-    })
-    .await;
-    if result.is_err() {
-        let _ = socket.send(Message::Close(None)).await;
-    }
-    if let Some(mut w) = worker {
-        let _ = w.child.kill().await;
-    }
+    };
+    let process = async {
+        let mut open = Some(open);
+        let mut stream = None;
+        // Only unanswered frames get the longer deadline. Neither deadline
+        // accumulates across a healthy recording.
+        while let Ok(Some(frame)) = tokio::time::timeout(STREAM_IDLE, rx.recv()).await {
+            let work = async {
+                let event = match frame {
+                    Message::Text(text) => match stream_command(&text)? {
+                        SpeechStreamCommand::Start {
+                            options,
+                            audio_encoding,
+                            partial_text,
+                        } => {
+                            let open = open.take().ok_or("Speech stream already started.")?;
+                            if !options.valid() {
+                                return Err(STREAM_FAILED);
+                            }
+                            let (mut worker, vad) = open(options.speech_silence_filtering)
+                                .await
+                                .map_err(|_| STREAM_FAILED)?;
+                            worker
+                                .request(&json!({
+                                    "kind": "begin",
+                                    "options": voice_transcribe::native_options(&options),
+                                    "filterSilence": options.speech_silence_filtering,
+                                    "vadPath": vad,
+                                    "partialText": partial_text,
+                                }))
+                                .await
+                                .map_err(|_| STREAM_FAILED)?;
+                            stream = Some((worker, options, audio_encoding, partial_text));
+                            json!({"type": "ready"})
+                        }
+                        SpeechStreamCommand::Finish => {
+                            let (mut worker, options, _, _) = stream
+                                .take()
+                                .ok_or("Start speech transcription before finishing.")?;
+                            let reply = worker
+                                .request(&json!({"kind": "finish"}))
+                                .await
+                                .map_err(|_| STREAM_FAILED)?;
+                            let raw = reply["text"].as_str().ok_or(STREAM_FAILED)?;
+                            json!({"type": "finished", "text": voice_transcribe::postprocess(raw, &options)})
+                        }
+                    },
+                    Message::Binary(bytes) => {
+                        let (worker, options, encoding, partial) = stream
+                            .as_mut()
+                            .ok_or("Start speech transcription before sending audio.")?;
+                        let pcm = encoding.decode(&bytes)?;
+                        let reply = worker
+                            .request(&json!({
+                                "kind": "feed", "pcm": STANDARD.encode(pcm.as_ref()),
+                            }))
+                            .await
+                            .map_err(|_| STREAM_FAILED)?;
+                        stream_update(&reply, *partial, options)?
+                    }
+                    _ => unreachable!(),
+                };
+                writer
+                    .send(Message::Text(event.to_string().into()))
+                    .await
+                    .map_err(|_| STREAM_FAILED)?;
+                Ok(stream.is_none())
+            };
+            let result = tokio::time::timeout(STREAM_STALLED, work)
+                .await
+                .unwrap_or(Err(STREAM_FAILED));
+            if matches!(result, Ok(false)) {
+                continue;
+            }
+            drop(stream);
+            let close = async {
+                let (code, reason) = if let Err(message) = result {
+                    let error = json!({"type": "error", "message": message});
+                    let _ = writer.send(Message::Text(error.to_string().into())).await;
+                    (1008, "Speech stream ended")
+                } else {
+                    (1000, "")
+                };
+                let _ = writer
+                    .send(Message::Close(Some(CloseFrame {
+                        code,
+                        reason: reason.into(),
+                    })))
+                    .await;
+            };
+            let _ = tokio::time::timeout(STREAM_IDLE, close).await;
+            break;
+        }
+    };
+    tokio::select! { _ = read => {}, _ = process => {} }
 }
+
 fn configured(settings: &Value) -> Value {
     let creds = &settings["cloudSpeechCredentials"];
     let is_set = |key: &str| match &creds[key] {
@@ -1632,6 +1622,10 @@ async fn set_key(
         Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"_tag":"EnvironmentInternalError","code":"internal_error","reason":"internal_error","traceId":uuid::Uuid::new_v4().to_string()}))).into_response(),
     }
 }
+#[cfg(test)]
+#[path = "voice_stream_tests.rs"]
+mod stream_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;

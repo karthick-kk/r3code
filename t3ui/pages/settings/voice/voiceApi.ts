@@ -5,7 +5,7 @@ import { backendBearer, backendStatus, backendUrl } from "../../../store";
 import { parseSpeechModels, parseSpeechStatus, type CloudSpeechProvider, type EnvironmentSpeechModel, type EnvironmentSpeechStatus, type SpeechModelUnloadTimeout } from "./speech";
 
 export interface VoiceTransport {
-  request: (method: "GET" | "POST", path: string, body?: unknown) => Promise<unknown>;
+  request: (method: "GET" | "POST", path: string, body?: unknown, signal?: AbortSignal) => Promise<unknown>;
   connected: () => boolean;
 }
 
@@ -20,11 +20,14 @@ function httpBase(): string {
 
 const INFERENCE_OR_DOWNLOAD_TIMEOUT_MS = 30 * 60_000;
 
-async function liveRequest(method: "GET" | "POST", path: string, body?: unknown): Promise<unknown> {
+async function liveRequest(method: "GET" | "POST", path: string, body?: unknown, signal?: AbortSignal): Promise<unknown> {
   const bearer = backendBearer();
   if (!bearer) throw new Error("Connect an environment first");
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), path.includes("/transcribe") ? INFERENCE_OR_DOWNLOAD_TIMEOUT_MS : 30_000);
+  const cancel = () => controller.abort();
+  if (signal?.aborted) cancel();
+  signal?.addEventListener("abort", cancel);
+  const timer = setTimeout(cancel, path.includes("/transcribe") ? INFERENCE_OR_DOWNLOAD_TIMEOUT_MS : 30_000);
   try {
     // Audio and credentials never follow a redirect to another host.
     const response = await fetch(`${httpBase()}${path}`, {
@@ -44,6 +47,7 @@ async function liveRequest(method: "GET" | "POST", path: string, body?: unknown)
     try { return await response.json(); } catch { return null; }
   } finally {
     clearTimeout(timer);
+    signal?.removeEventListener("abort", cancel);
   }
 }
 
@@ -126,21 +130,21 @@ export function encodeSpeechPcmRequest(pcm: Uint8Array, options: SpeechTranscrip
 }
 
 /** transcribeEnvironmentPcm: 16 kHz mono float32 PCM to the environment's selected model. */
-export async function transcribeSpeechPcm(pcm: Uint8Array, options: SpeechTranscriptionOptions): Promise<string> {
-  const result = (await transport.request("POST", "/api/voice/transcribe", encodeSpeechPcmRequest(pcm, options))) as { text?: unknown } | null;
+export async function transcribeSpeechPcm(pcm: Uint8Array, options: SpeechTranscriptionOptions, signal?: AbortSignal): Promise<string> {
+  const result = (await transport.request("POST", "/api/voice/transcribe", encodeSpeechPcmRequest(pcm, options), signal)) as { text?: unknown } | null;
   return typeof result?.text === "string" ? result.text : "";
 }
 
 /** transcribeCloudPcm: the same PCM request to `/api/voice/cloud/:provider/transcribe` (OpenRouter names its model). */
-export async function transcribeCloudSpeechPcm(provider: "openai" | "xai" | "openrouter", pcm: Uint8Array, options: SpeechTranscriptionOptions, model?: string): Promise<string> {
+export async function transcribeCloudSpeechPcm(provider: "openai" | "xai" | "openrouter", pcm: Uint8Array, options: SpeechTranscriptionOptions, model?: string, signal?: AbortSignal): Promise<string> {
   const query = model === undefined ? "" : `?model=${encodeURIComponent(model)}`;
-  const result = (await transport.request("POST", `/api/voice/cloud/${provider}/transcribe${query}`, encodeSpeechPcmRequest(pcm, options))) as { text?: unknown } | null;
+  const result = (await transport.request("POST", `/api/voice/cloud/${provider}/transcribe${query}`, encodeSpeechPcmRequest(pcm, options), signal)) as { text?: unknown } | null;
   return typeof result?.text === "string" ? result.text : "";
 }
 
 /** getEnvironmentSpeechStreamUrl: a media WebSocket ticket for /ws/voice (`/api/auth/websocket-ticket/media`). */
-export async function speechStreamUrl(path: string): Promise<string> {
-  const result = (await transport.request("POST", "/api/auth/websocket-ticket/media")) as { ticket?: unknown } | null;
+export async function speechStreamUrl(path: string, signal?: AbortSignal): Promise<string> {
+  const result = (await transport.request("POST", "/api/auth/websocket-ticket/media", undefined, signal)) as { ticket?: unknown } | null;
   if (!result || typeof result.ticket !== "string" || !result.ticket) throw new Error("The environment returned no connection ticket.");
   const url = new URL(path, httpBase());
   url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
@@ -148,8 +152,10 @@ export async function speechStreamUrl(path: string): Promise<string> {
   return url.toString();
 }
 
-/** browserVoiceInput: the environment streams (supportsStreaming or supportsBufferedStreaming in its status). */
-export async function speechStreamingAvailable(): Promise<boolean> {
-  const raw = (await transport.request("GET", "/api/voice/status")) as { supported?: unknown; supportsStreaming?: unknown; supportsBufferedStreaming?: unknown } | null;
-  return raw?.supported === true && (raw.supportsStreaming === true || raw.supportsBufferedStreaming === true);
+/** browserVoiceInput: native streaming follows the client switch. A buffered-only model can also accept frames. */
+export async function speechStreamEncoding(streamingEnabled: boolean, signal?: AbortSignal): Promise<"pcm16" | "float32" | null> {
+  const status = (await transport.request("GET", "/api/voice/status", undefined, signal)) as Record<string, unknown> | null;
+  if (status?.supported !== true || status.state === "missing-model") return null;
+  if (status.supportsStreaming === true ? !streamingEnabled : status.supportsBufferedStreaming !== true) return null;
+  return status.supportsStreamPcm16 === true ? "pcm16" : "float32";
 }

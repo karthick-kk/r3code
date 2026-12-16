@@ -2,6 +2,7 @@
 // updating, failed to update, or runs an older server (version mismatch): "Updating / Could not update / Update
 // available for N machine(s)", "<n> need(s) a manual update", and Update all / Update N machines / Retry.
 import { signal, Storage } from "nsh";
+import { localServerEngine } from "../store";
 import { serverEnvironmentIdOf } from "./machineMentions";
 import type { BannerItem } from "../components/banners/bannerTypes";
 import { serverUpdateStageLabel, type ServerUpdateState } from "../components/banners/serverUpdate";
@@ -78,7 +79,8 @@ function candidateMachines(): UpdateMachine[] {
     if (!machine) return [];
     const config = machine.key === "primary" ? { environment: serverEnvironment() } : environmentConfigs()[machine.key] ?? null;
     const version = machine.key === "primary" ? (serverEnvironment()?.serverVersion as string | undefined) ?? null : environmentServerVersion(machine.key);
-    const mismatch = resolveVersionMismatch(version);
+    // The bundled Rust server updates with R3, not via a T3 package install.
+    const mismatch = machine.key === "primary" && localServerEngine() === "r3" ? null : resolveVersionMismatch(version);
     const state = machineUpdateStates()[machine.key] ?? { status: "idle" as const };
     const serverEnvironmentId = serverEnvironmentIdOf(machine.key, { environment: serverEnvironment() }) ?? machine.key;
     const dismissKey = mismatch ? versionMismatchDismissalKey(serverEnvironmentId, mismatch) : null;

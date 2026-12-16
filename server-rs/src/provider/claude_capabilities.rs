@@ -261,7 +261,7 @@ pub(super) fn discovered_with_catalog(
     (json!(models),json!(commands),json!(update))
 }
 
-pub(crate) const MANIFEST_T3_CODE_VERSION: &str = "0.1.13";
+pub(crate) const MANIFEST_T3_CODE_VERSION: &str = "0.1.16";
 
 fn parse_semver_parts(raw: &str) -> Option<(u64, u64, u64, usize)> {
     let trimmed = raw.trim().strip_prefix('v').unwrap_or(raw.trim());
@@ -459,8 +459,8 @@ mod tests {
     fn compatibility_checks_bundled_manifest_ranges() {
         let agy_old = check_compatibility("antigravity", Some("agy_acp_server_1.4.5"), None).unwrap();
         assert_eq!(agy_old["status"], "broken");
-        assert_eq!(agy_old["recommendedRange"], ">=1.5.12 <2");
-        assert!(broken_runtime_detail("Antigravity", "1.4.5", Some(&agy_old), Some("Update it")).unwrap().contains(">=1.5.12 <2"));
+        assert_eq!(agy_old["recommendedRange"], ">=1.5.22 <2");
+        assert!(broken_runtime_detail("Antigravity", "1.4.5", Some(&agy_old), Some("Update it")).unwrap().contains(">=1.5.22 <2"));
 
         let agy_new = check_compatibility("antigravity", Some("1.5.12"), None).unwrap();
         assert_eq!(agy_new["status"], "supported");
@@ -471,7 +471,7 @@ mod tests {
         assert_eq!(check_compatibility("opencode", Some("2.0.18"), None).unwrap()["status"], "supported");
         assert_eq!(check_compatibility("pi", Some("0.84.2"), None).unwrap()["status"], "broken");
         assert_eq!(check_compatibility("pi", Some("0.84.3"), None).unwrap()["status"], "supported");
-        assert_eq!(check_compatibility("grok", Some("1.0.12"), None).unwrap()["status"], "broken");
+        assert!(check_compatibility("grok", Some("1.0.12"), None).is_none());
         assert_eq!(check_compatibility("muse", Some("1.4.2-R1"), None).unwrap()["status"], "supported");
         assert_eq!(check_compatibility("fx", Some("0.0.13"), None).unwrap()["status"], "supported");
         assert_eq!(check_compatibility("codex", Some("0.148.0"), None).unwrap()["status"], "broken");

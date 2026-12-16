@@ -1,5 +1,6 @@
 // The media block above a user bubble, from TimelineUserMessageRow.tsx: one image keeps its own
 // shape (h-48, rounded-2xl); several share one rounded w-80 collage split by hairlines.
+import { MAX_FILE_BYTES } from "../../backend/attachments";
 import type { MessageAttachment } from "./AttachmentPreview";
 
 const THUMBNAIL_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp"];
@@ -18,12 +19,12 @@ const mimeOf = (attachment: MessageAttachment) => attachment.mimeType.toLowerCas
 
 /** isVideoAttachment: a file whose type is video/*. */
 export function isVideoAttachment(attachment: MessageAttachment): boolean {
-  return attachment.type !== "image" && mimeOf(attachment).startsWith("video/");
+  return attachment.type !== "image" && attachment.sizeBytes <= PLAYER_BYTES && mimeOf(attachment).startsWith("video/");
 }
 
 /** filePreviewKind "audio": a file whose type is audio/*. */
 export function isAudioAttachment(attachment: MessageAttachment): boolean {
-  return attachment.type !== "image" && mimeOf(attachment).startsWith("audio/");
+  return attachment.type !== "image" && attachment.sizeBytes <= PLAYER_BYTES && mimeOf(attachment).startsWith("audio/");
 }
 
 /** Images, videos and audio get their own blocks; everything else is a file card. */
@@ -37,7 +38,7 @@ export function splitAttachments(attachments: readonly MessageAttachment[]) {
 }
 
 /** The largest video or audio file played inline; bigger ones keep their file card. */
-export const PLAYER_BYTES = 64 * 1024 * 1024;
+export const PLAYER_BYTES = MAX_FILE_BYTES;
 
 /** "1:05": minutes and zero-padded seconds. */
 export function formatClock(seconds: number): string {

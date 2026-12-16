@@ -69,3 +69,18 @@ test("a changed value shows the reset mark and reset writes the shipped default"
   await app.press("label:Reset Fast worktree checkout to default");
   await expect(app.texts()).toContain('server.updateSettings {"fastWorktreeCheckout":false}');
 });
+
+test("Labs shows thread groups only on capable servers and reverts the beta switch on failure", async () => {
+  const app = await open("./SettingsControlsFixture.tsx", { width: 1100, height: 1400 });
+  await app.press("label:Connect fixture");
+  await expect(app.shows("label:Thread groups")).toBe(false);
+  await app.press("label:Offer thread groups");
+  await expect(app.shows("id:Thread groups (off)")).toBe(true);
+  await app.press("label:Fail writes");
+  await app.press("label:Thread groups");
+  await expect(app.texts()).toContain('server.updateSettings {"threadGroupsEnabled":true}');
+  await expect(app.shows("id:Thread groups (on)")).toBe(true);
+  await app.press("label:Settle requests");
+  await expect(app.shows("id:Thread groups (off)")).toBe(true);
+  await expect(app.texts()).toContain("Settings are managed by your organization");
+});

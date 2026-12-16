@@ -1,14 +1,9 @@
-// What the composer attaches besides text. The web's editor draws these as inline chips; an NSH
-// `Input` holds plain text only, so they show as a strip of chips above the field instead
-// (chat/ComposerPendingContexts, FileTagChip, ModelMentionChip):
-//   - `#` pull requests become `review-comment` context records (buildPullRequestReferenceContext),
-//     sent in `message.dispatch`'s `context` with a `[#12](t3-context://...)` marker appended to the
-//     text, exactly as the web serializes an attached reference;
-//   - `@path` mentions and `$skill` mentions stay in the text (the web serializes them in the prompt
-//     too) and the strip shows a chip for each one the prompt still names, so removing the chip
-//     removes the mention.
+// Composer context references travel as both inline prompt markers and structured records.
+// PR references, diff comments and file excerpts share a wire kind, but only PRs also
+// appear in the pull request strip. Ordinary @path and $skill mentions stay in the text.
 import { signal, Storage } from "nsh";
 import type { PullRequestRef } from "./commandItems";
+import type { ReviewCommentRecord as DiffReviewCommentRecord } from "../diff/diffComments";
 import type { AssistantCitation } from "../thread/markdown/assistantCitations";
 import { createAssistantTextSelector } from "../thread/citations/citationText";
 import type { ResponseSubagent } from "../thread/timeline/subagents";
@@ -17,9 +12,18 @@ export type ChipKind = "file" | "folder" | "skill" | "pull-request";
 
 export interface ComposerChip { id: string; kind: ChipKind; label: string; detail: string; token: string | null }
 
-export interface PullRequestContextRecord {
+interface ReviewFields {
   version: 1; contextId: string; kind: "review-comment"; label: string; sectionId: string; sectionTitle: string; filePath: string;
-  startIndex: 0; endIndex: 0; rangeLabel: string; text: string; diff: string;
+  startIndex: number; endIndex: number; rangeLabel: string; text: string; diff: string; fenceLanguage?: string;
+}
+
+export interface ReviewCommentContextRecord extends ReviewFields {
+  pullRequest?: never;
+  /** The native diff needs the selection to restore its gutter annotation. */
+  selection?: DiffReviewCommentRecord["selection"];
+}
+
+export interface PullRequestContextRecord extends ReviewFields {
   pullRequest: { number: number; title: string; url: string; headBranch: string; baseBranch: string; state: "open" | "closed" | "merged"; isDraft: boolean };
 }
 
@@ -103,7 +107,16 @@ export interface ResponseContextRecord {
   version: 1; kind: "response"; contextId: string; label: string; itemId: string; citation: AssistantCitation;
   subagents?: ResponseSubagent[];
 }
-export type ExtraContextRecord = ThreadContextRecord | TerminalContextRecord | PreviewAnnotationContextRecord | EnvironmentContextRecord | ResponseContextRecord;
+export type ExtraContextRecord = ThreadContextRecord | TerminalContextRecord | PreviewAnnotationContextRecord | EnvironmentContextRecord | ResponseContextRecord | ReviewCommentContextRecord;
+type ContextRecord = PullRequestContextRecord | ExtraContextRecord;
+// A note can be placed inline with Quote or staged without a marker with Comment.
+// Keep that distinction in drafts/stashes only, not in the dispatched context.
+type DraftRecord<T extends ContextRecord = ContextRecord> = T & { draftInline?: true };
+
+function isPullRequest(record: ContextRecord): record is PullRequestContextRecord {
+  return record.kind === "review-comment" && record.pullRequest !== undefined;
+}
+
 /** COMPOSER_CONTEXT_TERMINAL_TEXT_MAX_CHARS' reference limit is far above a screenful; selections are bounded the same way here. */
 export const TERMINAL_CONTEXT_TEXT_MAX = 50_000;
 
@@ -136,23 +149,68 @@ export function terminalContextRecord(input: { terminalId: string; terminalLabel
   };
 }
 
-/** The inline marker a thread or terminal record puts in the prompt. */
+/** The inline marker a context record puts in the prompt. */
 export const extraContextMarker = (record: ExtraContextRecord) => contextMarker(record.kind, record.contextId, record.label);
+
+// Match the prompt editor's whole token. Its identity is the kind and id, not the displayed label.
+const CONTEXT_REFERENCE = /\[(?:\\.|[^\]\\]){0,200}\]\(t3-context:\/\/v1\/([a-z-]+)\/([A-Za-z0-9_-]{1,128})\)/g;
+function referencesIn(text: string) {
+  const keys = new Set<string>();
+  for (const match of text.matchAll(CONTEXT_REFERENCE)) keys.add(`${match[1]}/${match[2]}`);
+  return (record: ContextRecord) => keys.has(`${record.kind}/${record.contextId}`);
+}
+
+/** Deleting a file annotation also removes its references, never a different quote of the same lines. */
+export function removeReviewCommentReference(prompt: string, contextId: string): string {
+  for (const match of [...prompt.matchAll(CONTEXT_REFERENCE)].reverse()) {
+    if (match[1] !== "review-comment" || match[2] !== contextId) continue;
+    let start = match.index;
+    let end = start + match[0].length;
+    if (prompt[end] === " ") end++;
+    else if (prompt[start - 1] === " ") start--;
+    prompt = prompt.slice(0, start) + prompt.slice(end);
+    if (start === prompt.length) prompt = prompt.trimEnd();
+  }
+  return prompt;
+}
 
 /** Context ids placed inline in a prompt (a menu pick or a drop); settleSendContext drops a record whose marker the prompt lost. */
 export const inlineContextIds = new Set<string>();
 
-const extras = signal<Record<string, ExtraContextRecord[]>>({});
-/** Every thread or terminal record attached so far, by id: a token copied from one prompt and pasted into another brings its record along. */
-const knownExtras = new Map<string, ExtraContextRecord>();
-export const attachedExtraContexts = (threadId: string | undefined): ExtraContextRecord[] => (threadId ? extras()[threadId] ?? [] : []);
+const extras = signal<Record<string, DraftRecord<ExtraContextRecord>[]>>({});
+/** A copied marker can bring its record into another draft in this process. */
+const knownContexts = new Map<string, ContextRecord>();
 
-export function attachExtraContext(threadId: string, record: ExtraContextRecord): void {
-  knownExtras.set(record.contextId, record);
-  updateExtras((all) => {
-    const list = all[threadId] ?? [];
-    return list.some((item) => item.contextId === record.contextId) ? all : { ...all, [threadId]: [...list, record] };
+// Only persistence and stash need placement. Keep public record lists (and thus the wire) clean.
+function attachedRecords<T extends ContextRecord>(list: DraftRecord<T>[] | undefined): T[] {
+  if (!list) return [];
+  if (!list.some((record) => record.draftInline)) return list;
+  return list.map((record) => {
+    if (!record.draftInline) return record;
+    const copy = { ...record };
+    delete copy.draftInline;
+    return copy;
   });
+}
+export const attachedExtraContexts = (threadId: string | undefined): ExtraContextRecord[] => threadId ? attachedRecords(extras()[threadId]) : [];
+
+// File excerpts and replies have always been inline, including in pre-flag saved drafts.
+function alwaysInline(record: ContextRecord): boolean {
+  return record.kind === "response" || (record.kind === "review-comment" && !record.pullRequest && !record.selection
+    && record.sectionId.startsWith("file:") && !record.text.trim());
+}
+
+function rememberContext(record: ContextRecord) {
+  knownContexts.set(record.contextId, record);
+  if (alwaysInline(record)) inlineContextIds.add(record.contextId);
+}
+
+export function attachExtraContext(threadId: string, record: ExtraContextRecord, inline = false): void {
+  const list = extras()[threadId] ?? [];
+  if (list.some((item) => item.contextId === record.contextId)) return;
+  rememberContext(record);
+  const item: DraftRecord<ExtraContextRecord> = inline && !alwaysInline(record) ? { ...record, draftInline: true } : record;
+  updateExtras((all) => ({ ...all, [threadId]: [...list, item] }));
 }
 
 /** Removes one attached record (a diff review comment deleted from the diff). */
@@ -192,12 +250,8 @@ export function replyPrompt(
     detachExtraContext(threadId, previous.contextId);
   }
   attachExtraContext(threadId, record);
-  inlineContextIds.add(record.contextId);
   return `${extraContextMarker(record)} ${prompt}`;
 }
-
-/** Every pull request record attached so far, by id (the pull request half of knownExtras). */
-const knownPullRequests = new Map<string, PullRequestContextRecord>();
 
 /**
  * readPastedComposerContext + useComposerContextImport: a pasted marker whose record this thread lacks gets the record it
@@ -209,20 +263,17 @@ const knownPullRequests = new Map<string, PullRequestContextRecord>();
 export function restorePastedContexts(threadId: string, text: string): number {
   if (!text.includes("t3-context://v1/")) return 0;
   let restored = 0;
-  for (const match of text.matchAll(/\]\(t3-context:\/\/v1\/(thread|terminal|preview-annotation|review-comment|environment|response)\/([A-Za-z0-9_-]{1,128})\)/g)) {
-    const kind = match[1];
-    const id = match[2] ?? "";
-    if (kind === "review-comment") {
-      const pr = knownPullRequests.get(id);
-      if (pr && !(referenced()[threadId] ?? []).some((item) => item.contextId === id)) { updateReferenced((all) => ({ ...all, [threadId]: [...(all[threadId] ?? []), pr] })); restored += 1; }
-      continue;
+  for (const match of text.matchAll(CONTEXT_REFERENCE)) {
+    const record = knownContexts.get(match[2]!);
+    if (!record || record.kind !== match[1]) continue;
+    if (isPullRequest(record)) {
+      if (attachedPullRequests(threadId).some((item) => item.contextId === record.contextId)) continue;
+      attachPullRequestRecord(threadId, { ...record, draftInline: true });
+    } else {
+      if (attachedExtraContexts(threadId).some((item) => item.contextId === record.contextId)) continue;
+      attachExtraContext(threadId, record, true);
     }
-    const record = knownExtras.get(id);
-    if (record && record.kind === kind && !attachedExtraContexts(threadId).some((item) => item.contextId === id)) {
-      attachExtraContext(threadId, record);
-      if (record.kind === "response") inlineContextIds.add(id);
-      restored += 1;
-    }
+    restored++;
   }
   return restored;
 }
@@ -233,6 +284,7 @@ export function contextDetailFor(threadId: string | undefined, kind: string, lab
   if (!record) return null;
   if (record.kind === "thread") return `Thread: ${record.title}`;
   if (record.kind === "environment") return null;
+  if (record.kind === "review-comment") return `${record.filePath} ${record.rangeLabel}${record.text ? `: ${record.text}` : ""}`;
   if (record.kind === "response") return record.citation?.text
     ? [...(Array.isArray(record.subagents) ? record.subagents.map((agent) => agent?.title).filter(Boolean) : []), record.citation.text].join("\n")
     : null;
@@ -243,7 +295,7 @@ export function contextDetailFor(threadId: string | undefined, kind: string, lab
 
 // --- per-thread state ---
 
-const referenced = signal<Record<string, PullRequestContextRecord[]>>({});
+const referenced = signal<Record<string, DraftRecord<PullRequestContextRecord>[]>>({});
 const mentions = signal<Record<string, { token: string; kind: ChipKind }[]>>({});
 
 // composerDraftStore persists a draft's review comments and context records with its prompt; the markers in the prompt
@@ -257,39 +309,81 @@ function persistContexts(): void {
     void Storage.setItem(CONTEXTS_STORAGE_KEY, value).catch(() => {});
   }, 300);
 }
-/** What a saved store holds: lists of records per thread; anything malformed is dropped. */
-export function readSavedContexts(text: string | null | undefined): { extras: Record<string, ExtraContextRecord[]>; referenced: Record<string, PullRequestContextRecord[]> } {
-  const out = { extras: {} as Record<string, ExtraContextRecord[]>, referenced: {} as Record<string, PullRequestContextRecord[]> };
+const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
+const isIndex = (value: unknown): value is number => typeof value === "number" && Number.isInteger(value) && value >= 0;
+
+/** Stash records are opaque and older drafts may have filed any review under referenced. */
+function isContextRecord(record: unknown): record is DraftRecord {
+  if (!isObject(record) || record.version !== 1 || typeof record.label !== "string" || typeof record.contextId !== "string"
+    || !/^[a-z0-9_-]{1,128}$/i.test(record.contextId) || (record.draftInline !== undefined && record.draftInline !== true)) return false;
+  switch (record.kind) {
+    case "review-comment": {
+      if (typeof record.sectionId !== "string" || !record.sectionId || typeof record.sectionTitle !== "string"
+        || typeof record.filePath !== "string" || !record.filePath || typeof record.rangeLabel !== "string"
+        || !isIndex(record.startIndex) || !isIndex(record.endIndex) || record.endIndex < record.startIndex
+        || typeof record.text !== "string" || typeof record.diff !== "string"
+        || (record.fenceLanguage !== undefined && typeof record.fenceLanguage !== "string")) return false;
+      const pr = record.pullRequest;
+      if (pr !== undefined) return isObject(pr) && isIndex(pr.number) && pr.number > 0 && typeof pr.title === "string"
+        && typeof pr.url === "string" && typeof pr.headBranch === "string" && typeof pr.baseBranch === "string"
+        && (pr.state === "open" || pr.state === "closed" || pr.state === "merged") && typeof pr.isDraft === "boolean";
+      const range = record.selection;
+      return range === undefined || (isObject(range) && isIndex(range.start) && isIndex(range.end)
+        && (range.side === "additions" || range.side === "deletions") && (range.endSide === "additions" || range.endSide === "deletions"));
+    }
+    case "thread": return typeof record.threadId === "string" && typeof record.title === "string" && typeof record.environmentId === "string";
+    case "environment": return typeof record.environmentId === "string";
+    case "terminal": return typeof record.terminalId === "string" && typeof record.terminalLabel === "string"
+      && isIndex(record.lineStart) && isIndex(record.lineEnd) && typeof record.text === "string";
+    case "preview-annotation": return typeof record.annotationId === "string" && typeof record.pageUrl === "string"
+      && (record.pageTitle === null || typeof record.pageTitle === "string") && typeof record.comment === "string"
+      && typeof record.targetSummary === "string" && Array.isArray(record.styleChanges);
+    case "response": return typeof record.itemId === "string" && isObject(record.citation) && typeof record.citation.text === "string";
+    default: return false;
+  }
+}
+
+function restoredRecord(value: unknown): DraftRecord | null {
+  // Normalize the legacy PR kind only if it actually carries PR metadata.
+  if (isObject(value) && value.kind === "pull-request" && value.pullRequest !== undefined) value = { ...value, kind: "review-comment" };
+  return isContextRecord(value) ? value : null;
+}
+
+type SavedContexts = { extras: Record<string, DraftRecord<ExtraContextRecord>[]>; referenced: Record<string, DraftRecord<PullRequestContextRecord>[]> };
+export function readSavedContexts(text: string | null | undefined): SavedContexts {
+  const out: SavedContexts = { extras: {}, referenced: {} };
   if (!text) return out;
   try {
-    const parsed = JSON.parse(text) as { extras?: unknown; referenced?: unknown };
-    const lists = (value: unknown, kinds: readonly string[]) => {
-      const result: Record<string, unknown[]> = {};
-      if (value && typeof value === "object") for (const [id, list] of Object.entries(value)) {
-        if (!Array.isArray(list)) continue;
-        const kept = list.filter((item) => item && typeof item === "object" && (item as { version?: unknown }).version === 1 && typeof (item as { contextId?: unknown }).contextId === "string" && kinds.includes((item as { kind?: string }).kind ?? ""));
-        if (kept.length > 0) result[id] = kept;
+    const parsed: unknown = JSON.parse(text);
+    if (!isObject(parsed)) return out;
+    for (const bucket of [parsed.extras, parsed.referenced]) {
+      if (!isObject(bucket)) continue;
+      for (const [id, list] of Object.entries(bucket)) {
+        if (!Array.isArray(list) || id in Object.prototype) continue;
+        for (const value of list) {
+          const record = restoredRecord(value);
+          if (!record) continue;
+          if (isPullRequest(record)) (out.referenced[id] ??= []).push(record);
+          else (out.extras[id] ??= []).push(record);
+        }
       }
-      return result;
-    };
-    out.extras = lists(parsed.extras, ["thread", "terminal", "preview-annotation", "response"]) as typeof out.extras;
-    out.referenced = lists(parsed.referenced, ["review-comment"]) as typeof out.referenced;
+    }
   } catch { /* an unreadable store holds nothing */ }
   return out;
 }
-/** Adds saved records to the live ones without replacing any. */
-export function mergeSavedContexts(saved: ReturnType<typeof readSavedContexts>): void {
-  for (const list of Object.values(saved.extras)) for (const record of list) {
-    knownExtras.set(record.contextId, record);
-    if (record.kind === "response") inlineContextIds.add(record.contextId);
-  }
-  for (const list of Object.values(saved.referenced)) for (const record of list) knownPullRequests.set(record.contextId, record);
-  const merge = <T extends { contextId: string }>(live: Record<string, T[]>, incoming: Record<string, T[]>) => {
+
+/** Adds saved records to the live ones without replacing any, including in the paste registry. */
+export function mergeSavedContexts(saved: SavedContexts): void {
+  const merge = <T extends ContextRecord>(live: Record<string, T[]>, incoming: Record<string, T[]>) => {
     const next = { ...live };
     for (const [id, list] of Object.entries(incoming)) {
-      const have = next[id] ?? [];
-      const extra = list.filter((record) => !have.some((item) => item.contextId === record.contextId));
-      if (extra.length > 0) next[id] = [...have, ...extra];
+      const have = new Map((live[id] ?? []).map((record) => [record.contextId, record]));
+      for (const record of list) {
+        if (have.has(record.contextId)) continue;
+        have.set(record.contextId, record);
+        rememberContext(record);
+      }
+      next[id] = [...have.values()];
     }
     return next;
   };
@@ -298,28 +392,35 @@ export function mergeSavedContexts(saved: ReturnType<typeof readSavedContexts>):
 }
 void Storage.getItem(CONTEXTS_STORAGE_KEY).then((text) => mergeSavedContexts(readSavedContexts(text))).catch(() => {});
 
-function updateExtras(fn: (all: Record<string, ExtraContextRecord[]>) => Record<string, ExtraContextRecord[]>): void { extras.update(fn); persistContexts(); }
-function updateReferenced(fn: (all: Record<string, PullRequestContextRecord[]>) => Record<string, PullRequestContextRecord[]>): void { referenced.update(fn); persistContexts(); }
+function updateExtras(fn: (all: SavedContexts["extras"]) => SavedContexts["extras"]): void { extras.update(fn); persistContexts(); }
+function updateReferenced(fn: (all: SavedContexts["referenced"]) => SavedContexts["referenced"]): void { referenced.update(fn); persistContexts(); }
 
-export const attachedPullRequests = (threadId: string | undefined): PullRequestContextRecord[] => (threadId ? referenced()[threadId] ?? [] : []);
+export const attachedPullRequests = (threadId: string | undefined): PullRequestContextRecord[] => threadId ? attachedRecords(referenced()[threadId]) : [];
 
 export function attachPullRequest(threadId: string, pr: Parameters<typeof pullRequestContextRecord>[0]): void {
-  const record = pullRequestContextRecord(pr);
-  knownPullRequests.set(record.contextId, record);
-  updateReferenced((all) => {
-    const list = all[threadId] ?? [];
-    return list.some((item) => item.contextId === record.contextId) ? all : { ...all, [threadId]: [...list, record] };
-  });
+  attachPullRequestRecord(threadId, pullRequestContextRecord(pr));
+}
+
+function attachPullRequestRecord(threadId: string, record: DraftRecord<PullRequestContextRecord>) {
+  const list = referenced()[threadId] ?? [];
+  if (list.some((item) => item.contextId === record.contextId)) return;
+  rememberContext(record);
+  updateReferenced((all) => ({ ...all, [threadId]: [...list, record] }));
 }
 
 export function detachPullRequest(threadId: string, contextId: string): void {
   updateReferenced((all) => ({ ...all, [threadId]: (all[threadId] ?? []).filter((item) => item.contextId !== contextId) }));
 }
 
-/** The records and markers a send carries, and the text with the markers appended. */
-export function sendContextFor(threadId: string): { records: PullRequestContextRecord[]; markers: string } {
+type MessageContext = { version: 1; records: ContextRecord[] };
+
+/** With settled text, /side needs the actual dispatch context, not the PR strip's marker list. */
+export function sendContextFor(threadId: string, text: string): MessageContext | undefined;
+export function sendContextFor(threadId: string): { records: PullRequestContextRecord[]; markers: string };
+export function sendContextFor(threadId: string, text?: string) {
+  if (text !== undefined) return messageContext(threadId, referencesIn(text));
   const records = attachedPullRequests(threadId);
-  return { records, markers: records.map((record) => contextMarker("review-comment", record.contextId, record.label)).join(" ") };
+  return { records, markers: records.map(pullRequestMarker).join(" ") };
 }
 
 /** The marker a pull request's record puts inline in the prompt (the composer shows it as a token). */
@@ -328,11 +429,13 @@ export const pullRequestMarker = (record: PullRequestContextRecord) => contextMa
 /** Before a send: records whose inline marker the prompt no longer holds are dropped (deleting the token removes the reference),
  * except those never placed inline; returns the markers the text still lacks (collectInlineContextIds). */
 export function settleSendContext(threadId: string, text: string, inline: ReadonlySet<string>): string {
-  updateReferenced((all) => ({ ...all, [threadId]: (all[threadId] ?? []).filter((record) => !inline.has(record.contextId) || text.includes(pullRequestMarker(record))) }));
-  updateExtras((all) => ({ ...all, [threadId]: (all[threadId] ?? []).filter((record) => !inline.has(record.contextId) || text.includes(extraContextMarker(record))) }));
+  const present = referencesIn(text);
+  const keep = (record: DraftRecord) => (!inline.has(record.contextId) && !record.draftInline) || present(record);
+  updateReferenced((all) => ({ ...all, [threadId]: (all[threadId] ?? []).filter(keep) }));
+  updateExtras((all) => ({ ...all, [threadId]: (all[threadId] ?? []).filter(keep) }));
   return [
-    ...attachedPullRequests(threadId).filter((record) => !text.includes(pullRequestMarker(record))).map(pullRequestMarker),
-    ...attachedExtraContexts(threadId).filter((record) => !text.includes(extraContextMarker(record))).map(extraContextMarker),
+    ...attachedPullRequests(threadId).filter((record) => !present(record)).map(pullRequestMarker),
+    ...attachedExtraContexts(threadId).filter((record) => !present(record)).map(extraContextMarker),
   ].join(" ");
 }
 
@@ -346,10 +449,15 @@ export function clearSendContext(threadId: string): void {
   updateExtras((all) => { const { [threadId]: _sent, ...rest } = all; return rest; });
 }
 
-/** The extras `sendThreadMessage` adds to `message.dispatch` / the launch message: the structured context records. */
-export function sendExtrasFor(threadId: string): { context?: { version: 1; records: (PullRequestContextRecord | ExtraContextRecord)[] } } {
-  const records = [...attachedPullRequests(threadId), ...attachedExtraContexts(threadId)];
-  return records.length ? { context: { version: 1, records } } : {};
+function messageContext(threadId: string, include: (record: ContextRecord) => boolean): MessageContext | undefined {
+  const records = [...attachedPullRequests(threadId), ...attachedExtraContexts(threadId)].filter(include);
+  return records.length ? { version: 1, records } : undefined;
+}
+
+/** The extras `sendThreadMessage` adds to `message.dispatch` / the launch message. */
+export function sendExtrasFor(threadId: string): { context?: MessageContext } {
+  const context = messageContext(threadId, () => true);
+  return context ? { context } : {};
 }
 
 export function rememberMention(threadId: string, token: string, kind: ChipKind): void {
@@ -390,18 +498,17 @@ export function removeMentionToken(draft: string, token: string): string {
 }
 
 /** promptStashStore records: the context records a stash takes from the composer (and clears), and puts back. */
-export function takeContextRecords(threadId: string): (PullRequestContextRecord | ExtraContextRecord)[] {
-  const records = [...attachedPullRequests(threadId), ...attachedExtraContexts(threadId)];
+export function takeContextRecords(threadId: string): DraftRecord[] {
+  const records = [...(referenced()[threadId] ?? []), ...(extras()[threadId] ?? [])];
   clearSendContext(threadId);
   return records;
 }
-export function restoreContextRecords(threadId: string, records: readonly { kind: string; contextId: string }[]): void {
-  for (const record of records) {
-    if (record.kind === "review-comment" || record.kind === "pull-request") {
-      const pr = record as PullRequestContextRecord;
-      knownPullRequests.set(pr.contextId, pr);
-      updateReferenced((all) => { const list = all[threadId] ?? []; return list.some((item) => item.contextId === pr.contextId) ? all : { ...all, [threadId]: [...list, pr] }; });
-    } else attachExtraContext(threadId, record as ExtraContextRecord);
+export function restoreContextRecords(threadId: string, records: readonly unknown[]): void {
+  for (const value of records) {
+    const record = restoredRecord(value);
+    if (!record) continue;
+    if (isPullRequest(record)) attachPullRequestRecord(threadId, record);
+    else attachExtraContext(threadId, record);
   }
 }
 

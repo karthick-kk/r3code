@@ -1,14 +1,16 @@
-// Live dictation text, as the reference streams it (client-runtime voice-input/stream.ts openSpeechStream over
-// /ws/voice, browserVoiceInput.ts): while recording, 16 kHz mono float32 PCM goes to the environment in chunks (at most two
-// in flight, each acknowledged by an "update" carrying the committed and tentative text), and "finish" ends with the final
-// transcript. NSH has no raw audio API, so the PCM comes from the growing WAV the osascript recorder writes
-// (desktop/audioCapture.ts): it is read again every poll and the bytes after the last read are fed.
-import { readFile } from "fs/promises";
+// client-runtime/voice-input/stream.ts over /ws/voice. The native recorder supplies a growing 16 kHz mono
+// Float32 WAV. Keep any backlog in that file, not in the JS heap, while the environment acknowledges frames.
+import fs from "fs/promises";
 
-/** SPEECH_STREAM_PATH / SPEECH_STREAM_MAX_CHUNK_BYTES / SPEECH_STREAM_MAX_QUEUED_BYTES (contracts speech.ts). */
 export const SPEECH_STREAM_PATH = "/ws/voice";
 export const SPEECH_STREAM_MAX_CHUNK_BYTES = 16_000 * 4;
-export const SPEECH_STREAM_MAX_QUEUED_BYTES = 16_000 * 4 * 5 * 60;
+export type ReadFileRange = (path: string, offset: number, length: number) => Promise<Uint8Array>;
+
+/** NSH extension on the default object, absent from older hosts and the published types. */
+export function nativeReadFileRange(): ReadFileRange | null {
+  const read = (fs as typeof fs & { readFileRange?: ReadFileRange })?.readFileRange;
+  return typeof read === "function" ? read.bind(fs) : null;
+}
 
 export interface SpeechStreamText { committed: string; tentative: string }
 
@@ -20,30 +22,47 @@ export interface SocketLike {
   addEventListener(event: "message", listener: (event: { data: unknown }) => void): void;
 }
 
-/** openSpeechStream, ported: a bounded send window, a revision check on every update, a 120 s response deadline. */
+/** shared/speech.ts encodeSpeechPcm16. WAV samples can start at an unaligned byte offset after padding. */
+function encodeSpeechPcm16(pcm: Uint8Array): Uint8Array {
+  // Both native Mac architectures are little-endian. Only an unaligned first block needs a copy.
+  const aligned = pcm.byteOffset % 4 ? pcm.slice() : pcm;
+  const samples = new Float32Array(aligned.buffer, aligned.byteOffset, aligned.byteLength / 4);
+  const encoded = new Int16Array(samples.length);
+  for (let i = 0; i < samples.length; i++) {
+    const sample = samples[i]!;
+    encoded[i] = sample <= -1 ? -32768 : sample >= 1 ? 32767 : Math.round(sample < 0 ? sample * 32768 : sample * 32767);
+  }
+  return new Uint8Array(encoded.buffer);
+}
+
+/** openSpeechStream: two outstanding frames, a revision check on every update, a 120 s response deadline. */
 export function openSpeechStream(input: {
   socket: SocketLike;
   options: unknown;
+  audioEncoding?: "pcm16" | "float32";
+  partialText?: boolean;
   canSend: () => boolean;
   onText: (text: SpeechStreamText) => void;
   onError: (error: Error) => void;
 }) {
   const socket = input.socket;
+  const audioEncoding = input.audioEncoding ?? "float32";
   let resolveFinal!: (text: string) => void;
   let rejectFinal!: (error: Error) => void;
   const final = new Promise<string>((resolve, reject) => { resolveFinal = resolve; rejectFinal = reject; });
   void final.catch(() => undefined);
-  let queue: Uint8Array[] = [];
-  let queuedBytes = 0;
-  const inFlight: number[] = [];
-  let inFlightBytes = 0;
+  const queue: Uint8Array[] = [];
+  let inFlight = 0;
+  let drained: Promise<void> | undefined;
+  let release: (() => void) | undefined;
+  const unblock = () => { release?.(); release = undefined; drained = undefined; };
   let finishing = false;
   let finishSent = false;
   let closed = false;
   let isReady = false;
   let revision = -1;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const cleanup = () => { if (timer) clearTimeout(timer); queue = []; queuedBytes = 0; };
+  const cleanup = () => { if (timer !== undefined) clearTimeout(timer); queue.length = 0; unblock(); };
   const fail = (error: Error, notify = true) => {
     if (closed) return;
     closed = true;
@@ -52,27 +71,37 @@ export function openSpeechStream(input: {
     socket.close();
     if (notify) input.onError(error);
   };
-  const armTimeout = () => { if (timer) clearTimeout(timer); timer = setTimeout(() => fail(new Error("Live transcription stopped responding.")), 120_000); };
+  const armTimeout = () => {
+    if (timer !== undefined) clearTimeout(timer);
+    timer = setTimeout(() => fail(new Error("Live transcription stopped responding.")), 120_000);
+  };
   const pump = () => {
     if (!isReady || closed || finishSent) return;
     if (!input.canSend()) { fail(new Error("Voice consent was revoked.")); return; }
-    while (inFlight.length < 2 && queue.length) {
+    while (inFlight < 2 && queue.length) {
       const chunk = queue.shift()!;
-      inFlight.push(chunk.byteLength);
-      inFlightBytes += chunk.byteLength;
-      queuedBytes -= chunk.byteLength;
+      inFlight++;
+      armTimeout();
       socket.send(chunk);
-      armTimeout();
     }
-    if (finishing && !queue.length && !inFlight.length) {
+    if (!queue.length) unblock();
+    // The server handles frames in order: finish can follow the last send before its acknowledgement.
+    if (finishing && !queue.length && !finishSent && !closed) {
       finishSent = true;
-      socket.send(JSON.stringify({ type: "finish" }));
       armTimeout();
+      socket.send(JSON.stringify({ type: "finish" }));
     }
   };
   socket.addEventListener("open", () => {
+    if (closed) return;
     if (!input.canSend()) { fail(new Error("Voice consent was revoked.")); return; }
-    if (!closed) socket.send(JSON.stringify({ type: "start", options: input.options }));
+    try {
+      socket.send(JSON.stringify({
+        type: "start", options: input.options,
+        ...(audioEncoding === "pcm16" ? { audioEncoding } : {}),
+        ...(input.partialText === false ? { partialText: false } : {}),
+      }));
+    } catch { fail(new Error("Could not connect to live transcription.")); }
   });
   socket.addEventListener("message", (event) => {
     if (closed) return;
@@ -83,25 +112,25 @@ export function openSpeechStream(input: {
         case "ready":
           if (isReady) throw new Error("Unexpected speech stream response.");
           isReady = true;
-          if (timer) clearTimeout(timer);
+          if (timer !== undefined) clearTimeout(timer);
           pump();
           break;
         case "update": {
-          if (!inFlight.length || typeof message.revision !== "number" || message.revision < revision) throw new Error("Unexpected speech stream response.");
+          if (!inFlight || typeof message.revision !== "number" || !Number.isInteger(message.revision) || message.revision < revision) throw new Error("Unexpected speech stream response.");
           revision = message.revision;
-          inFlightBytes -= inFlight.shift()!;
-          if (timer) clearTimeout(timer);
+          inFlight--;
+          if (timer !== undefined) clearTimeout(timer);
           const text = message.text as SpeechStreamText | null;
           if (text && typeof text.committed === "string" && typeof text.tentative === "string") input.onText(text);
           pump();
-          if (inFlight.length) armTimeout();
+          if (!closed && (inFlight || finishSent)) armTimeout();
           break;
         }
         case "finished":
-          if (!finishSent) throw new Error("Unexpected speech stream response.");
+          if (!finishSent || typeof message.text !== "string") throw new Error("Unexpected speech stream response.");
           closed = true;
           cleanup();
-          resolveFinal(typeof message.text === "string" ? message.text : "");
+          resolveFinal(message.text);
           socket.close();
           break;
         case "error":
@@ -118,9 +147,13 @@ export function openSpeechStream(input: {
   socket.addEventListener("error", () => fail(new Error("Could not connect to live transcription.")));
   armTimeout();
   return {
-    feed(bytes: Uint8Array) {
+    audioEncoding,
+    /** The WAV producer waits for this block to leave the queue before reading another range. */
+    feed(pcm: Uint8Array) {
       if (closed || finishing) return;
-      if (queuedBytes + inFlightBytes + bytes.byteLength > SPEECH_STREAM_MAX_QUEUED_BYTES) { fail(new Error("Voice recordings are limited to five minutes.")); return; }
+      if (!input.canSend()) { fail(new Error("Voice consent was revoked.")); return; }
+      if (pcm.byteLength % 4) { fail(new Error("Incomplete microphone sample.")); return; }
+      const bytes = audioEncoding === "pcm16" ? encodeSpeechPcm16(pcm) : pcm;
       let offset = 0;
       while (offset < bytes.length) {
         const tail = queue[queue.length - 1];
@@ -131,16 +164,15 @@ export function openSpeechStream(input: {
           merged.set(tail);
           merged.set(bytes.subarray(offset, offset + appended), tail.byteLength);
           queue[queue.length - 1] = merged;
-          queuedBytes += appended;
           offset += appended;
           continue;
         }
         const chunk = bytes.slice(offset, offset + SPEECH_STREAM_MAX_CHUNK_BYTES);
         queue.push(chunk);
-        queuedBytes += chunk.byteLength;
         offset += chunk.byteLength;
       }
       try { pump(); } catch { fail(new Error("Could not send microphone audio.")); }
+      if (queue.length) return drained ??= new Promise<void>((resolve) => { release = resolve; });
     },
     finish() {
       finishing = true;
@@ -165,24 +197,68 @@ export function wavDataStart(bytes: Uint8Array): number | null {
   return null;
 }
 
-/**
- * Follows a WAV being written: each `poll()` reads the file again and returns the whole float32 samples after the last
- * read (the data chunk's size field is not trusted while the recorder still writes).
- */
-export function followWav(path: string, read: (path: string) => Promise<Uint8Array> = async (file) => new Uint8Array(await readFile(file))) {
-  let sent = -1;
+// Two seconds of native Float32, one full PCM16 frame; well below the host's 1 MiB range maximum.
+const WAV_BLOCK_BYTES = 2 * SPEECH_STREAM_MAX_CHUNK_BYTES;
+const EMPTY = new Uint8Array(0);
+
+/** Single-reader cursor. During capture the data size is a placeholder; after stop it excludes any trailing chunks. */
+export function followWav(path: string, read: ReadFileRange) {
+  let start = 0;
+  let offset = 0;
+  let end: number | undefined;
+  let first: Uint8Array | undefined;
+  async function locate(final: boolean): Promise<boolean> {
+    if (start) return true;
+    let header: Uint8Array;
+    try { header = await read(path, 0, WAV_BLOCK_BYTES); } catch (cause) {
+      if (final) throw cause;
+      return false; // The recorder may not have created the file yet.
+    }
+    const found = wavDataStart(header);
+    if (found === null) {
+      if (final || header.byteLength >= WAV_BLOCK_BYTES) throw new Error("Missing WAV data chunk.");
+      return false;
+    }
+    start = offset = found;
+    first = header.subarray(start);
+    return true;
+  }
+  async function finalDataBytes(): Promise<number> {
+    if (end === undefined) {
+      await locate(true);
+      const field = await read(path, start - 4, 4);
+      const length = new DataView(field.buffer, field.byteOffset, field.byteLength).getUint32(0, true);
+      if (!length || length % 4 || start + length < offset) throw new Error("Invalid final WAV length.");
+      end = start + length;
+    }
+    return end - start;
+  }
   return {
-    async poll(): Promise<Uint8Array> {
-      let bytes: Uint8Array;
-      try { bytes = await read(path); } catch { return new Uint8Array(0); }
-      const start = wavDataStart(bytes);
-      if (start === null) return new Uint8Array(0);
-      if (sent < 0) sent = start;
-      const end = start + Math.floor((bytes.byteLength - start) / 4) * 4;
-      if (end <= sent) return new Uint8Array(0);
-      const fresh = bytes.slice(sent, end);
-      sent = end;
-      return fresh;
+    /** On stream failure only retry a verified short clip. Never invoke the unbounded whole-file loader. */
+    async batch(maxBytes: number, requireConsent: () => void): Promise<Uint8Array | null> {
+      const length = await finalDataBytes();
+      if (length > maxBytes) return null;
+      const pcm = new Uint8Array(length);
+      for (let written = 0; written < length;) {
+        requireConsent();
+        const block = await read(path, start + written, Math.min(length - written, WAV_BLOCK_BYTES));
+        if (!block.byteLength) throw new Error("Truncated microphone recording.");
+        pcm.set(block, written);
+        written += block.byteLength;
+      }
+      return pcm;
+    },
+    async poll(final = false): Promise<Uint8Array> {
+      if (!(await locate(final))) return EMPTY;
+      if (final) await finalDataBytes();
+      const limit = end === undefined ? WAV_BLOCK_BYTES : Math.min(WAV_BLOCK_BYTES, end - offset);
+      if (!limit) return EMPTY;
+      const bytes = first ?? await read(path, offset, limit);
+      first = undefined;
+      const count = Math.floor(Math.min(bytes.byteLength, limit) / 4) * 4;
+      if (final && !count) throw new Error("Truncated microphone recording.");
+      offset += count; // A partial last sample is picked up intact by the next range.
+      return bytes.subarray(0, count);
     },
   };
 }

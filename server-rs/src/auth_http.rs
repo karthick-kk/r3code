@@ -543,6 +543,11 @@ async fn t3_connect_mint_credential(
 const INTERNAL_PEER_HEADER: &str = "x-t3-internal-socket-peer";
 #[derive(Clone)]
 pub(crate) struct SocketPeer(std::net::SocketAddr);
+impl SocketPeer {
+    pub(crate) fn ip(&self) -> std::net::IpAddr {
+        self.0.ip()
+    }
+}
 impl
     axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, tokio::net::TcpListener>>
     for SocketPeer

@@ -6,6 +6,46 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(crate) const DEFAULT_CODEX_MODEL: &str = "gpt-6.3-astra";
+
+fn family(slug: &str) -> &str {
+    if slug.starts_with("openai.gpt-") { &slug[7..] } else { slug }
+}
+
+// Prefer an actual catalog entry, not a prefix match or an unlisted model. If
+// none are available the CLI's own default remains untouched.
+fn prefer_codex_default(rows: &mut [Value]) {
+    for preferred in [DEFAULT_CODEX_MODEL, "gpt-6-astra", "gpt-5.6-sol", "gpt-5.6-terra"] {
+        if let Some(index) = rows.iter().position(|m| {
+            m["isCustom"] != true && m["slug"].as_str().is_some_and(|s| family(s) == preferred)
+        }) {
+            for row in rows.iter_mut() {
+                row.as_object_mut().unwrap().remove("isDefault");
+            }
+            rows[index]["isDefault"] = json!(true);
+            return;
+        }
+    }
+}
+
+fn update_required_models(version: Option<&str>, rows: &[Value]) -> Vec<Value> {
+    use super::claude_capabilities::satisfies_semver_range;
+    let Some(version) = version else { return vec![] };
+    let manifest: Value = serde_json::from_str(include_str!("../../data/model-manifest.json"))
+        .expect("bundled provider manifest");
+    manifest["providers"]["codex"]["models"].as_array().into_iter().flatten().filter_map(|entry| {
+        let slug = entry["slug"].as_str()?;
+        let min = entry.pointer("/adapter/codex/minVersion")?.as_str()?;
+        if entry["status"] != "current" || !satisfies_semver_range(version, &format!("<{min}"))
+            || rows.iter().any(|m| m["slug"].as_str().is_some_and(|s| family(s) == family(slug))) {
+            return None;
+        }
+        let mut hint = json!({"slug":slug, "name":entry["name"], "minVersion":min});
+        if let Some(badge) = entry.get("badge") { hint["badge"] = badge.clone(); }
+        Some(hint)
+    }).collect()
+}
+
 fn model(row: &Value) -> Option<Value> {
     let slug = row.get("model")?.as_str()?;
     let mut descriptors = Vec::new();
@@ -14,7 +54,7 @@ fn model(row: &Value) -> Option<Value> {
         .and_then(Value::as_array)
         .filter(|e| !e.is_empty())
     {
-        let default = if slug.starts_with("gpt-6-astra") {
+        let default = if family(slug) == "gpt-6-astra" {
             Some("medium")
         } else {
             row.get("defaultReasoningEffort").and_then(Value::as_str)
@@ -185,25 +225,7 @@ fn snapshot(cwd: &Path, launch: CodexLaunch) -> Result<DiscoverySnapshot, Provid
         }
         cursor = next;
     }
-    for family in [
-        "gpt-6-astra",
-        "gpt-5.6-sol",
-        "gpt-5.6-terra",
-        "gpt-5.6-luna",
-    ] {
-        if let Some(index) = rows.iter().position(|m| {
-            m["slug"].as_str().is_some_and(|s| {
-                let s = s.strip_prefix("openai.").unwrap_or(s);
-                s == family || s.starts_with(&format!("{family}-"))
-            })
-        }) {
-            for row in &mut rows {
-                row.as_object_mut().unwrap().remove("isDefault");
-            }
-            rows[index]["isDefault"] = json!(true);
-            break;
-        }
-    }
+    prefer_codex_default(&mut rows);
     let skills = client.request("skills/list", Some(json!({"cwds":[cwd.to_string_lossy()]})), remaining()).ok().and_then(|v| v.get("data").and_then(Value::as_array).cloned()).unwrap_or_default().into_iter().flat_map(|entry| entry.get("skills").and_then(Value::as_array).cloned().unwrap_or_default()).filter_map(|s| {
         let mut v = json!({"name":s.get("name")?,"path":s.get("path")?,"enabled":s.get("enabled").unwrap_or(&json!(true))});
         for key in ["description","scope","shortDescription"] { if let Some(value) = s.get(key) { v[key]=value.clone(); } }
@@ -298,6 +320,8 @@ pub(crate) fn discover_instance(
             ) {
                 provider["compatibilityAdvisory"] = advisory;
             }
+            let updates = update_required_models(version.as_deref(), &models);
+            if !updates.is_empty() { provider["updateRequiredModels"] = Value::Array(updates); }
             provider["models"] = json!(models);
             provider["skills"] = json!(skills);
             if let Some(usage) = usage { provider["usageLimits"] = usage; }
@@ -448,6 +472,28 @@ mod tests {
             .contains("Could not start"));
         assert!(!second[0].to_string().contains("private"));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn codex_catalog_prefers_listed_astra_and_explains_missing_models() {
+        let mut rows = vec![json!({"slug":"custom","isDefault":true}),
+            json!({"slug":"gpt-6.3-astra-preview"}), json!({"slug":"gpt-6-astra"})];
+        prefer_codex_default(&mut rows);
+        assert_eq!(rows[2]["isDefault"], true);
+        let updates = update_required_models(Some("v0.177.2"), &rows);
+        assert_eq!(updates, vec![json!({"slug":"gpt-6.3-astra", "name":"GPT-6.3 Astra", "minVersion":"0.177.3"})]);
+        assert!(update_required_models(Some("0.177.3"), &rows).is_empty());
+        assert!(update_required_models(Some("unknown"), &rows).is_empty());
+        rows.push(json!({"slug":"openai.gpt-6.3-astra"}));
+        prefer_codex_default(&mut rows);
+        assert_eq!(rows[3]["isDefault"], true);
+        assert!(rows[..3].iter().all(|m| m.get("isDefault").is_none()));
+        assert!(update_required_models(Some("0.177.2"), &rows).is_empty());
+        let mut other = vec![json!({"slug":"gpt-5.6-luna"}), json!({"slug":"custom","isDefault":true})];
+        prefer_codex_default(&mut other);
+        assert_eq!(other[1]["isDefault"], true);
+        let manifest: Value = serde_json::from_str(include_str!("../../data/model-manifest.json")).unwrap();
+        assert_eq!(manifest["providers"]["codex"]["defaults"]["chat"], DEFAULT_CODEX_MODEL);
     }
 
     #[test]

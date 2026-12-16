@@ -2,9 +2,10 @@
 // which build it is, as the stage's artwork, the other stage's artwork, a version pill or nothing.
 //
 // The web's stage is its build channel (APP_STAGE_LABEL: Latest, Nightly or Dev) unless the connected server's version says
-// Nightly. This app is a development build of the port and has no channel of its own, so its stage is Dev; the default mode,
-// `artwork`, therefore draws the Dev blueprint behind the sidebar header, which is what this app has always drawn. A server on
-// a nightly version makes the stage Nightly, as in the web.
+// Nightly. A release build (tools/release_r3.py, which builds with --capture-source) records channel "latest" in its build
+// identity and is Latest, with no artwork or pill; every other build is Dev, and the default mode, `artwork`, draws the Dev
+// blueprint behind the sidebar header. A server on a nightly version makes the stage Nightly, as in the web.
+import { buildIdentity } from "../../buildIdentity";
 import { settingValue } from "../../store";
 import { builtThemeForMode } from "./builtTheme";
 import { serverEnvironment } from "./settingsState";
@@ -17,8 +18,10 @@ export type StageVariant = "nightly" | "dev";
 export const DEFAULT_ENVIRONMENT_IDENTIFICATION_MODE: EnvironmentIdentificationMode = "artwork";
 const MODES: ReadonlyArray<string> = ["artwork", "nightly-artwork", "dev-artwork", "pill", "none"];
 const NIGHTLY_SERVER_VERSION_PATTERN = /^[^-+]+-(?:nightly|preview)\.\d{8}\.\d+$/;
+/** The stage a build's recorded channel gives: Latest for a release build, Dev otherwise. */
+export const appStageLabel = (channel: string | undefined): "Latest" | "Dev" => (channel === "latest" ? "Latest" : "Dev");
 /** The port's own channel. */
-export const APP_STAGE_LABEL = "Dev";
+export const APP_STAGE_LABEL = appStageLabel(buildIdentity.channel);
 
 export const ENVIRONMENT_IDENTIFICATION_LABELS: Record<EnvironmentIdentificationMode, string> = {
   artwork: "Artwork", "nightly-artwork": "Nightly artwork", "dev-artwork": "Dev artwork", pill: "Version pill", none: "None",

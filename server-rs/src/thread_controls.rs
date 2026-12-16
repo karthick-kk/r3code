@@ -2,7 +2,7 @@
 use crate::{
     event_bus::{BusError, EventBus},
     event_store::{self, Event, Receipt},
-    thread_commands::CommitResult,
+    thread_commands::{groups, CommitResult},
 };
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
@@ -16,6 +16,11 @@ pub enum Control<'a> {
     PinReorder { order_key: &'a str },
     ActiveReorder { order_key: &'a str },
     Tag { tag: &'a str, tagged: bool },
+    Group {
+        group: Option<groups::ThreadGroup>,
+        // Absent skips the guard; explicit null expects an ungrouped thread.
+        expected_group: Option<Option<groups::ThreadGroup>>,
+    },
 }
 
 /// The caller validates command schema and trims order keys and tags.
@@ -49,54 +54,56 @@ where
         Control::PinReorder { .. } => ("thread.pin.reorder", "thread.pin-reordered"),
         Control::ActiveReorder { .. } => ("thread.active.reorder", "thread.active-reordered"),
         Control::Tag { .. } => ("thread.tag.set", "thread.tags-updated"),
+        // Group membership is organization, not activity. Reuse the backwards-compatible event.
+        Control::Group { .. } => ("thread.group.set", "thread.tags-updated"),
     };
+    let groups_enabled = matches!(command, Control::Group { .. }) && groups::enabled(bus);
     bus.commit(|tx| {
         check(tx)?;
         if let Some(receipt)=event_store::get_receipt(tx,command_id,"thread")? { return Ok((CommitResult{receipt,committed:false},vec![])); }
         let row: Option<(String,Option<String>)> = tx.query_row("SELECT payload_json,deleted_at FROM orchestration_v2_projection_threads WHERE thread_id=?1",[thread_id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
         let mut error=match &row { None=>Some(format!("Thread {thread_id} does not exist.")), Some((_,Some(_)))=>Some(format!("Thread {thread_id} is deleted.")), _=>None };
         let mut thread:Value=match &row {Some((raw,_))=>serde_json::from_str(raw).map_err(|_|rusqlite::Error::InvalidQuery)?,None=>Value::Null};
-        if error.is_none() && !matches!(command,Control::Tag {..}) && !thread["archivedAt"].is_null() { error=Some(format!("Thread {thread_id} is archived.")); }
+        if let Control::Group { expected_group, .. } = &command {
+            if error.is_none() {
+                if !groups_enabled {
+                    error = Some("Thread groups is off on this machine. Turn it on in its Settings → Labs.".into());
+                } else if expected_group.as_ref().is_some_and(|expected| {
+                    !groups::same(expected.as_ref(), &thread["group"])
+                }) {
+                    error = Some("The thread group changed. Review its membership and try again.".into());
+                }
+            }
+        }
+        if error.is_none() && !matches!(command,Control::Tag {..} | Control::Group {..}) && !thread["archivedAt"].is_null() { error=Some(format!("Thread {thread_id} is archived.")); }
         if error.is_none() && matches!(command,Control::PinReorder {..}) && thread["pinnedAt"].is_null() { error=Some(format!("Thread {thread_id} is not pinned and cannot be reordered.")); }
         if error.is_none() && matches!(command,Control::ActiveReorder {..}) && (!thread["pinnedAt"].is_null() || thread["settledOverride"]=="settled") { error=Some(format!("Thread {thread_id} is not active and cannot be reordered.")); }
         if let Control::Snooze {until}=command { if error.is_none() {
             let future=chrono::DateTime::parse_from_rfc3339(until).ok().zip(chrono::DateTime::parse_from_rfc3339(now).ok()).is_some_and(|(a,b)|a>b);
             if !future { error=Some(format!("Thread {thread_id} snooze wake time {until} is not in the future.")); }
-            else {
-                let pending:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_runtime_requests WHERE thread_id=?1 AND status='pending' AND kind!='user_input')",[thread_id],|r|r.get(0))?;
-                if pending { error=Some(format!("Thread {thread_id} has a pending approval and cannot be snoozed.")); }
-                else {
-                    let blocked:bool=tx.query_row("WITH latest AS (
-                        SELECT * FROM orchestration_v2_projection_runs
-                        WHERE thread_id=?1 AND status!='queued'
-                          AND NOT (status='cancelled' AND json_extract(payload_json,'$.startedAt') IS NULL)
-                        ORDER BY (completed_at IS NULL) DESC, julianday(completed_at) DESC, ordinal DESC LIMIT 1
-                    ), failure AS (
-                        SELECT i.payload_json FROM orchestration_v2_projection_turn_items i JOIN latest r ON i.run_id=r.run_id
-                        WHERE i.type='error' AND i.status='failed' AND i.node_id=json_extract(r.payload_json,'$.rootNodeId')
-                        ORDER BY julianday(i.updated_at) DESC, i.ordinal DESC, i.turn_item_id DESC LIMIT 1
-                    )
-                    SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_runs q
-                        LEFT JOIN orchestration_v2_projection_messages m ON m.message_id=json_extract(q.payload_json,'$.userMessageId')
-                        WHERE q.thread_id=?1 AND q.status='queued'
-                          AND json_type(m.payload_json,'$.notification') IS NULL
-                          AND json_type(m.payload_json,'$.delegatedCompletion') IS NULL
-                          AND NOT EXISTS (SELECT 1 FROM latest r, failure f
-                            WHERE r.status='failed'
-                              AND json_extract(r.payload_json,'$.providerInstanceId')=json_extract(q.payload_json,'$.providerInstanceId')
-                              AND json_extract(f.payload_json,'$.failure.class')='usage_limit'
-                              AND COALESCE((SELECT json_extract(s.payload_json,'$.lastError') FROM orchestration_v2_projection_provider_sessions s
-                                WHERE s.thread_id=?1 AND json_extract(s.payload_json,'$.providerInstanceId')=json_extract(r.payload_json,'$.providerInstanceId')
-                                ORDER BY julianday(s.updated_at) DESC LIMIT 1), json_extract(f.payload_json,'$.failure.message')) IS json_extract(f.payload_json,'$.failure.message')))", [thread_id],|r|r.get(0))?;
-                    if blocked { error=Some(format!("Thread {thread_id} has a queued run and cannot be snoozed.")); }
-                }
+            else if let Some(reason) = snooze_blocker(tx, thread_id)? {
+                error = Some(format!("Thread {thread_id} {reason} and cannot be snoozed."));
             }
         }}
         let mut receipt=Receipt{command_id:command_id.into(),aggregate_kind:"thread".into(),aggregate_id:thread_id.into(),command_type:kind.into(),accepted_at:now.into(),result_sequence:event_store::latest_thread_sequence(tx,Some(thread_id))?,status:if error.is_some(){"rejected"}else{"accepted"}.into(),error};
         if !event_store::insert_receipt_if_absent(tx,&receipt)? {return Err(rusqlite::Error::InvalidQuery)}
         if receipt.error.is_some() {return Ok((CommitResult{receipt,committed:false},vec![]))}
         match command {
-            Control::Snooze {until}=>{thread["snoozedUntil"]=json!(until); thread["snoozedAt"]=json!(now); thread["updatedAt"]=json!(now); if let Some(recovery)=thread["limitRecovery"].as_object_mut(){recovery.insert("snooze".into(),json!(false));} else {thread["limitRecovery"]=Value::Null;}},
+            Control::Group { group, .. } => {
+                // Even a no-op claims this command ID so a retry cannot undo a later move.
+                if groups::same(group.as_ref(), &thread["group"]) {
+                    return Ok((CommitResult { receipt, committed: false }, vec![]));
+                }
+                if let Some(group) = &group {
+                    if let Some(until) = groups::join_snooze_until(tx, &thread, group, now)? {
+                        if snooze_blocker(tx, thread_id)?.is_none() {
+                            snooze(&mut thread, &until, now);
+                        }
+                    }
+                }
+                thread["group"] = json!(group);
+            }
+            Control::Snooze { until } => snooze(&mut thread, until, now),
             Control::Unsnooze=>{if !thread["snoozedUntil"].is_null(){thread["lastSnoozeWakeAt"]=json!(now);thread["updatedAt"]=json!(now);} thread["snoozedUntil"]=Value::Null;thread["snoozedAt"]=Value::Null;},
             Control::AutoSettle {enabled}=>{
                 let disabled=!thread["autoSettleDisabledAt"].is_null();
@@ -119,6 +126,57 @@ where
         let event=Event{id:uuid::Uuid::new_v4().to_string(),aggregate_kind:"thread".into(),stream_id:thread_id.into(),event_type:event_type.into(),occurred_at:now.into(),command_id:Some(command_id.into()),causation_event_id:None,correlation_id:Some(command_id.into()),actor_kind:"client".into(),payload:thread,metadata:json!({})};
         let events=event_store::append(tx,&[event])?;receipt.result_sequence=events.last().unwrap().sequence;event_store::upsert_receipt(tx,&receipt)?;Ok((CommitResult{receipt,committed:true},events))
     })
+}
+
+fn snooze(thread: &mut Value, until: &str, now: &str) {
+    thread["snoozedUntil"] = json!(until);
+    thread["snoozedAt"] = json!(now);
+    thread["updatedAt"] = json!(now);
+    if let Some(recovery) = thread["limitRecovery"].as_object_mut() {
+        recovery.insert("snooze".into(), json!(false));
+    } else {
+        thread["limitRecovery"] = Value::Null;
+    }
+}
+
+fn snooze_blocker(
+    tx: &rusqlite::Transaction<'_>,
+    thread_id: &str,
+) -> rusqlite::Result<Option<&'static str>> {
+    let pending: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_runtime_requests WHERE thread_id=?1 AND status='pending' AND kind!='user_input')",
+        [thread_id], |r| r.get(0),
+    )?;
+    if pending {
+        return Ok(Some("has a pending approval"));
+    }
+    let blocked: bool = tx.query_row(
+        "WITH latest AS (
+            SELECT * FROM orchestration_v2_projection_runs
+            WHERE thread_id=?1 AND status!='queued'
+              AND NOT (status='cancelled' AND json_extract(payload_json,'$.startedAt') IS NULL)
+            ORDER BY (completed_at IS NULL) DESC, julianday(completed_at) DESC, ordinal DESC LIMIT 1
+        ), failure AS (
+            SELECT i.payload_json FROM orchestration_v2_projection_turn_items i JOIN latest r ON i.run_id=r.run_id
+            WHERE i.type='error' AND i.status='failed' AND i.node_id=json_extract(r.payload_json,'$.rootNodeId')
+            ORDER BY julianday(i.updated_at) DESC, i.ordinal DESC, i.turn_item_id DESC LIMIT 1
+        )
+        SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_runs q
+            LEFT JOIN orchestration_v2_projection_messages m ON m.message_id=json_extract(q.payload_json,'$.userMessageId')
+            WHERE q.thread_id=?1 AND q.status='queued'
+              AND json_type(m.payload_json,'$.notification') IS NULL
+              AND json_type(m.payload_json,'$.delegatedCompletion') IS NULL
+              AND json_type(m.payload_json,'$.scheduledTaskId') IS NULL
+              AND NOT EXISTS (SELECT 1 FROM latest r, failure f
+                WHERE r.status='failed'
+                  AND json_extract(r.payload_json,'$.providerInstanceId')=json_extract(q.payload_json,'$.providerInstanceId')
+                  AND json_extract(f.payload_json,'$.failure.class')='usage_limit'
+                  AND COALESCE((SELECT json_extract(s.payload_json,'$.lastError') FROM orchestration_v2_projection_provider_sessions s
+                    WHERE s.thread_id=?1 AND json_extract(s.payload_json,'$.providerInstanceId')=json_extract(r.payload_json,'$.providerInstanceId')
+                    ORDER BY julianday(s.updated_at) DESC LIMIT 1), json_extract(f.payload_json,'$.failure.message')) IS json_extract(f.payload_json,'$.failure.message')))",
+        [thread_id], |r| r.get(0),
+    )?;
+    Ok(blocked.then_some("has a queued run"))
 }
 
 #[cfg(test)]

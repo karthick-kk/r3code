@@ -14,6 +14,7 @@ import { NetworkAccessRows, networkAccessAvailable } from "../../../desktop/Netw
 import { effect, Scroll, signal, Text, View } from "nsh";
 import { Menu, MenuItem } from "nsh/base";
 import { DialogInput as Input } from "../../../components/DialogInput";
+import { record } from "../../../backend/client";
 import { backendStatus, backendUrl, localServerEngine } from "../../../store";
 import { SettingsButton, SettingsRow, SettingsSection, SettingsSwitch } from "../../../components/SettingsLayout";
 import { DialogField, SettingsDialog } from "../../../components/SettingsDialog";
@@ -331,9 +332,7 @@ function NetworkAccessRow() {
 }
 
 function PreviewTunnelRow() {
-  const env = () => serverEnvironment();
-  const capabilities = () => (env()?.capabilities ?? null) as Record<string, unknown> | null;
-  const shown = () => capabilities()?.previewTunnelSetting === true;
+  const shown = () => record(serverEnvironment()?.capabilities)?.previewTunnelSetting === true;
   const policy = () => serverManagedPolicy();
   const denial = () => {
     const cap = managedCapabilityDenial(policy(), "previewTunnel");
@@ -341,10 +340,11 @@ function PreviewTunnelRow() {
     const org = managedSettingLock(policy(), "enablePreviewTunnel");
     return org !== undefined ? `Managed by ${org}.` : undefined;
   };
-  const checked = () => denial() === undefined && serverSettings()?.enablePreviewTunnel !== false;
+  const checked = () => record(policy()?.limits)?.previewTunnel !== false && serverSettings()?.enablePreviewTunnel !== false;
   const busy = signal(false);
+  const disabled = () => !holds("access:write") || denial() !== undefined || busy();
   const toggle = async (next: boolean) => {
-    if (busy() || !holds("access:write") || denial() !== undefined) return;
+    if (disabled()) return;
     busy.set(true);
     try {
       replaceServerSettings(await requestServer("server.updateSettings", { patch: { enablePreviewTunnel: next } }));
@@ -360,14 +360,15 @@ function PreviewTunnelRow() {
       <SettingsRow
         title="Preview tunnel"
         description="Lets other devices open this machine's local servers: browser tabs loaded on the device, Open on this device, and port forwarding. Off: browser tabs stream from this machine."
-        managed={denial()}
         control={
-          <SettingsSwitch
-            label="Allow the preview tunnel"
-            checked={checked()}
-            disabled={!holds("access:write") || denial() !== undefined || busy()}
-            onChange={(next) => void toggle(next)}
-          />
+          <ManagedControl reason={denial()}>
+            <SettingsSwitch
+              label="Allow the preview tunnel"
+              checked={checked()}
+              disabled={disabled()}
+              onChange={(next) => void toggle(next)}
+            />
+          </ManagedControl>
         }
       />
     </SearchAnchor>

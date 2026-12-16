@@ -14,10 +14,16 @@ import urllib.request
 ROOT = Path(__file__).resolve().parent.parent
 ORIGIN = "https://github.com/longbridge/nsh.git"
 NSH_COMMIT = "e626a8dd8f8d8b277b9507cfd5ac74d0e67020f3"
-# Patched host tree includes the upstream memo, dialog, and QuickJS interrupt fixes,
-# and pinning WebKitGTK's font DPI to 96 so web views match the GPUI UI's text size.
-PATCHED_TREE = "65f06f4fb9dfef0535c94810f465bab20533c2d8"
-OVERLAY = ROOT / "third_party/nsh-host-patches/production-nsh-v0.4.0.patch"
+# The production patch already incorporates the earlier individual patches.
+# 0026-gpui-webkit-xft-dpi.patch pins WebKitGTK's font DPI to 96 so web views
+# match the GPUI UI's text size on Xwayland sessions with non-96 Xft.dpi.
+PATCHED_TREE = "1c594d724aafc87cb0517c189b5ead81b3733750"
+PATCH_DIR = ROOT / "third_party/nsh-host-patches"
+OVERLAYS = (
+    PATCH_DIR / "production-nsh-v0.4.0.patch",
+    PATCH_DIR / "0026-fs-read-file-range.patch",
+    PATCH_DIR / "0026-gpui-webkit-xft-dpi.patch",
+)
 GPUI_VERSION = "0.1.9"
 GPUI_ARCHIVES = {
     "gpui-fast-apple": "f0f7e8b94df58e003dbad2a5b21cf6000a928b7a49020b0b68573e514a5a9888",
@@ -88,7 +94,8 @@ def prepare_host(output: Path, upstream: str = ORIGIN, crate_dir: Path | None = 
         for name, digest in GPUI_ARCHIVES.items():
             unpack_crate(checkout, name, digest, crate_dir)
         git("add", "--", "vendor")
-        git("apply", "--index", "--whitespace=nowarn", str(OVERLAY))
+        for overlay in OVERLAYS:
+            git("apply", "--index", "--whitespace=nowarn", str(overlay))
         tree = subprocess.check_output(["git", "-C", str(checkout), "write-tree"], text=True).strip()
         if tree != PATCHED_TREE:
             raise ValueError(f"Patched NSH tree {tree} does not match the recorded host source")

@@ -7,7 +7,9 @@ use super::codex_events::{
 use crate::{
     event_bus::{BusError, EventBus},
     event_store::{self, Event},
+    message_search_text::readable_search_text,
     outbox::{self, Effect},
+    tool_output_image_bytes::strip_unserved_tool_output_image_bytes,
 };
 use rusqlite::{params, OptionalExtension, Transaction};
 use serde_json::{json, Value};
@@ -76,7 +78,19 @@ fn artifact(
         }
         "message.updated" => {
             let p = json!({"createdBy":"agent","creationSource":"provider","id":message,"threadId":t.thread_id,"runId":t.run_id,"nodeId":node,"role":"assistant","text":a.text,"attachments":[],"streaming":!a.completed,"createdAt":a.started_at,"updatedAt":a.updated_at});
-            tx.execute("INSERT INTO orchestration_v2_projection_messages(message_id,thread_id,run_id,node_id,role,streaming,created_at,updated_at,payload_json) VALUES (?1,?2,?3,?4,'assistant',?5,?6,?7,?8) ON CONFLICT(message_id) DO UPDATE SET streaming=excluded.streaming,updated_at=excluded.updated_at,payload_json=excluded.payload_json",params![message,t.thread_id,t.run_id,node,!a.completed,a.started_at,a.updated_at,p.to_string()])?;
+            let search_text = if a.completed {
+                readable_search_text(&a.text)
+            } else {
+                None
+            };
+            tx.execute(
+                "INSERT INTO orchestration_v2_projection_messages(
+                   message_id,thread_id,run_id,node_id,role,streaming,created_at,updated_at,payload_json,search_text
+                 ) VALUES (?1,?2,?3,?4,'assistant',?5,?6,?7,?8,?9)
+                 ON CONFLICT(message_id) DO UPDATE SET streaming=excluded.streaming,
+                   updated_at=excluded.updated_at,payload_json=excluded.payload_json,search_text=excluded.search_text",
+                params![message,t.thread_id,t.run_id,node,!a.completed,a.started_at,a.updated_at,p.to_string(),search_text],
+            )?;
             p
         }
         _ => {
@@ -222,122 +236,6 @@ pub(crate) fn cancel_native_request(
         Ok(((),event_store::append(tx,&events)?))
     })
 }
-fn bound_tool_output(value: &mut Value) {
-    fn image_data(v: &Value) -> Option<Option<usize>> {
-        if v["type"] != "image" {
-            return None;
-        }
-        let source = v.get("source").filter(|v| v.is_object());
-        let (mime, data) = if let Some(s) = source {
-            if s["type"] != "base64" {
-                return None;
-            }
-            (s["media_type"].as_str(), s["data"].as_str())
-        } else {
-            (v["mimeType"].as_str(), v["data"].as_str())
-        };
-        if !matches!(
-            mime.map(|s| s.to_ascii_lowercase()).as_deref(),
-            Some("image/png" | "image/jpeg" | "image/gif" | "image/webp")
-        ) {
-            return None;
-        }
-        Some(data.map(str::len))
-    }
-    fn strip(v: &mut Value, key: &str, depth: usize, served: bool) {
-        if depth > 32 || served {
-            return;
-        }
-        if let Some(a) = v.as_array_mut() {
-            for x in a {
-                strip(x, "", depth + 1, false);
-            }
-            return;
-        }
-        let Some(o) = v.as_object_mut() else {
-            return;
-        };
-        let typ = o.get("type").and_then(Value::as_str);
-        let image = typ == Some("image")
-            || key == "image"
-            || (["mimeType", "mime_type", "media_type", "type"]
-                .iter()
-                .any(|k| {
-                    o.get(*k)
-                        .and_then(Value::as_str)
-                        .is_some_and(|s| s.to_ascii_lowercase().starts_with("image/"))
-                })
-                && typ
-                    .is_none_or(|s| s == "base64" || s.to_ascii_lowercase().starts_with("image/")));
-        let mut removed = None;
-        for (k, x) in o.iter_mut() {
-            if image && matches!(k.as_str(), "data" | "blob" | "base64") {
-                if let Some(s) = x.as_str() {
-                    let body = s.trim_end_matches('=');
-                    if s.len() >= 64
-                        && s.len() - body.len() <= 2
-                        && !body.is_empty()
-                        && body
-                            .bytes()
-                            .all(|c| c.is_ascii_alphanumeric() || b"+/_-".contains(&c))
-                    {
-                        removed = Some(body.len() * 3 / 4);
-                        *x = Value::Null;
-                        continue;
-                    }
-                }
-            }
-            strip(x, k, depth + 1, false);
-        }
-        if let Some(size) = removed {
-            o.retain(|k, v| !(matches!(k.as_str(), "data" | "blob" | "base64") && v.is_null()));
-            o.insert("sizeBytes".into(), json!(size));
-        }
-    }
-    fn candidates(a: &mut [Value]) {
-        let mut count = 0;
-        for v in a {
-            let valid = image_data(v);
-            let served =
-                valid.is_some() && count < 8 && valid.flatten().is_none_or(|n| n <= 13_981_016);
-            if valid.is_some() {
-                count += 1;
-            }
-            strip(v, "", 1, served);
-        }
-    }
-    if let Some(a) = value.as_array_mut() {
-        candidates(a);
-    } else if value.get("content").is_some_and(Value::is_array) {
-        let o = value.as_object_mut().unwrap();
-        for (k, v) in o {
-            if k == "content" {
-                candidates(v.as_array_mut().unwrap());
-            } else {
-                strip(v, k, 1, false);
-            }
-        }
-    } else {
-        let served = image_data(value).is_some_and(|n| n.is_none_or(|n| n <= 13_981_016));
-        strip(value, "", 0, served);
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn bounds_only_unserved_image_bodies() {
-    let data = "A".repeat(64);
-    let mut output = json!((0..9)
-        .map(|_| json!({"type":"image","mimeType":"image/png","data":data}))
-        .collect::<Vec<_>>());
-    bound_tool_output(&mut output);
-    assert_eq!(output[0]["data"], data);
-    assert!(output[8].get("data").is_none());
-    assert_eq!(output[8]["sizeBytes"], 48);
-    let mut nested = json!({"file":{"type":"image/png","base64":data}});
-    bound_tool_output(&mut nested);
-    assert_eq!(nested["file"]["sizeBytes"], 48);
-}
 
 fn tool(tx: &Transaction<'_>, a: &ToolArtifact, emit: &mut Vec<Event>) -> rusqlite::Result<()> {
     let t = &a.turn;
@@ -351,9 +249,7 @@ fn tool(tx: &Transaction<'_>, a: &ToolArtifact, emit: &mut Vec<Event>) -> rusqli
         i.as_object_mut().unwrap().extend(fields.clone());
     }
     if a.kind == "dynamic_tool" {
-        if let Some(output) = i.get_mut("output") {
-            bound_tool_output(output);
-        }
+        strip_unserved_tool_output_image_bytes(&mut i);
     }
     if a.kind == "file_change" {
         for key in ["diffStr", "oldStr", "newStr"] {
@@ -642,6 +538,73 @@ mod tests {
         crate::migrations::run_ported_migrations(&mut db).unwrap();
         EventBus::new(db, 16)
     }
+    #[test]
+    fn migration_repairs_also_apply_to_new_provider_events() {
+        let bus = bus();
+        let data = "A".repeat(64);
+        let tool = ToolArtifact {
+            turn: turn(),
+            native_item_id: "image".into(),
+            ordinal: 1,
+            started_at: "start".into(),
+            updated_at: "end".into(),
+            status: "completed".into(),
+            kind: "dynamic_tool".into(),
+            fields: json!({"toolName":"Read","output":{
+                "content":[{"type":"image","mimeType":"image/png","data":data}],
+                "file":{"type":"image/png","base64":data}
+            }}),
+        };
+        let mut assistant = AssistantArtifact {
+            turn: turn(),
+            native_item_id: "response".into(),
+            phase: None,
+            text: r"See [posts.\$id.tsx](file)".into(),
+            ordinal: 2,
+            started_at: "start".into(),
+            updated_at: "end".into(),
+            completed: false,
+        };
+        ingest(
+            &bus,
+            &[
+                NormalizedEvent::ToolUpdated(tool),
+                NormalizedEvent::MessageUpdated(assistant.clone()),
+            ],
+        )
+        .unwrap();
+        let stored_text = || {
+            bus.commit(|tx| {
+                let text: Option<String> = tx.query_row(
+                    "SELECT search_text FROM orchestration_v2_projection_messages",
+                    [],
+                    |r| r.get(0),
+                )?;
+                Ok((text, vec![]))
+            })
+            .unwrap()
+        };
+        assert_eq!(stored_text(), None);
+        assistant.completed = true;
+        ingest(&bus, &[NormalizedEvent::MessageUpdated(assistant.clone())]).unwrap();
+        assert_eq!(stored_text().as_deref(), Some("See posts.$id.tsx"));
+        assistant.text = "no links".into();
+        ingest(&bus, &[NormalizedEvent::MessageUpdated(assistant)]).unwrap();
+        assert_eq!(stored_text(), None);
+        bus.commit(|tx| {
+            for sql in [
+                "SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE type='dynamic_tool'",
+                "SELECT payload_json FROM orchestration_events WHERE event_type='turn-item.updated'",
+            ] {
+                let raw: String = tx.query_row(sql, [], |r| r.get(0))?;
+                let item: Value = serde_json::from_str(&raw).unwrap();
+                assert_eq!(item["output"]["content"][0]["data"], data);
+                assert_eq!(item["output"]["file"], json!({"type":"image/png","sizeBytes":48}));
+            }
+            Ok(((), vec![]))
+        }).unwrap();
+    }
+
     #[test]
     fn native_subagent_spawn_and_terminal_snapshot_are_projected() {
         use crate::provider::codex_events::{CodexRootTurnTranslator, Translation};

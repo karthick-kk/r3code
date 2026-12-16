@@ -1,4 +1,5 @@
 // Run native inference in a disposable process so a stuck native call can be killed.
+import { once } from 'node:events';
 const speech = await import(process.env.T3_SPEECH_MODULE || 'transcribe-cpp');
 
 async function load(path, backend) {
@@ -67,6 +68,11 @@ async function filterSilenceWithVad(pcm, vadPath) {
   }
 }
 
+function offlineWindowSamples(model) {
+  const maxAudioMs = model.capabilities?.maxAudioMs ?? 0;
+  return Math.min(640000, maxAudioMs > 0 ? Math.max(1, Math.floor(maxAudioMs * 8)) : 640000);
+}
+
 async function transcribe(model, pcm, rawOptions) {
   const options = nativeOptions(model, rawOptions);
   // Some models reject inputs below their advertised maximum. Split those errors
@@ -80,8 +86,7 @@ async function transcribe(model, pcm, rawOptions) {
     }
   }
   if (typeof model.supports === 'function' && model.supports('long_form')) return run(pcm);
-  const maxAudioMs = model.capabilities?.maxAudioMs ?? 0;
-  const maximum = Math.min(640000, maxAudioMs > 0 ? Math.max(1, Math.floor(maxAudioMs * 8)) : 640000);
+  const maximum = offlineWindowSamples(model);
   const texts = [];
   for (let start = 0; start < pcm.length; start += maximum) texts.push(await run(pcm.subarray(start, start + maximum)));
   return texts.filter(Boolean).join(' ').trim();
@@ -115,133 +120,154 @@ async function runSingleShot() {
   } else process.stdout.write('{}');
 }
 
-async function runStreamMode() {
-  let model;
-  let modelPath;
-  let acceleration = 'auto';
-  let cpu = false;
+// Keep the old five-minute bound on any one native session. A model may retain
+// audio internally even though we never keep a replay log in the worker.
+const nativeWindowSamples = 16000 * 5 * 60;
+// Even fully JSON-escaped this fits the server's 1 MiB worker reply limit.
+const maxTranscriptLength = 100000;
+
+async function beginRecording(model, msg) {
+  const options = nativeOptions(model, msg.options || {});
+  const partialText = msg.partialText !== false;
+  const native = model.capabilities?.supportsStreaming && typeof model.createSession === 'function';
+  // Offline models, including long_form models, only see complete, bounded
+  // windows and one final tail. Don't re-decode the recording on every feed.
+  const pending = native ? null : new Float32Array(offlineWindowSamples(model));
+  let count = 0;
+  let revision = 0;
+  let completed = '';
   let session;
   let stream;
-  let streamOptions = {};
-  let nativeStreaming = false;
-  let revision = 0;
-  let bufferedChunks = [];
-  let bufferedSamples = 0;
-  let lastTranscribedSamples = 0;
-  let lastCommitted = '';
-  let filterSilence = false;
-  let vadPath;
 
-  const reply = (obj) => {
-    process.stdout.write(JSON.stringify(obj) + '\n');
-  };
+  function append(text) {
+    const part = text.trim();
+    if (part) completed = completed ? `${completed} ${part}` : part;
+    if (completed.length > maxTranscriptLength) throw new Error('Speech transcript too large');
+  }
 
-  const resetStream = () => {
-    try { stream?.reset?.(); } catch {}
-    try { session?.dispose?.(); } catch {}
-    stream = undefined;
-    session = undefined;
+  async function openNative() {
+    session = model.createSession();
+    stream = await session.stream(options);
+  }
+
+  function dispose() {
+    try { stream?.reset?.(); } finally { session?.dispose?.(); }
+    stream = session = undefined;
+  }
+
+  async function flush() {
+    if (!count) return;
+    if (native) {
+      if (typeof stream.finalize === 'function') {
+        await stream.finalize();
+        append(stream.text.full);
+      } else {
+        // Older R3 runtimes return the final transcript from finish().
+        const result = await stream.finish();
+        append(typeof result === 'string' ? result :
+          result?.text ?? stream.text?.full ?? stream.text?.committed);
+      }
+    } else {
+      let pcm = pending.subarray(0, count);
+      if (msg.filterSilence && msg.vadPath) pcm = await filterSilenceWithVad(pcm, msg.vadPath);
+      if (pcm.length) append(await transcribe(model, pcm, options));
+    }
+    count = 0;
+  }
+
+  if (native) await openNative();
+  return {
+    dispose,
+    async feed(pcm) {
+      // A 64,000 byte wire frame can hold up to two seconds of PCM16.
+      if (!pcm.length || pcm.length > 32000) throw new Error('Invalid speech chunk');
+      let text = null;
+      if (native) {
+        const rotate = count + pcm.length > nativeWindowSamples;
+        if (rotate) {
+          await flush();
+          dispose();
+          await openNative();
+        }
+        const update = await stream.feed(pcm);
+        count += pcm.length;
+        if (partialText && (rotate || update?.committedChanged || update?.tentativeChanged)) {
+          const { committed = '', tentative = '' } = stream.text;
+          const prefix = completed ? `${completed} ` : '';
+          if (prefix.length + committed.length + tentative.length > maxTranscriptLength)
+            throw new Error('Speech transcript too large');
+          text = { committed: prefix + committed, tentative };
+        }
+      } else {
+        const before = completed.length;
+        for (let offset = 0; offset < pcm.length;) {
+          const size = Math.min(pending.length - count, pcm.length - offset);
+          pending.set(pcm.subarray(offset, offset + size), count);
+          count += size;
+          offset += size;
+          if (count === pending.length) await flush();
+        }
+        if (partialText && completed.length !== before) text = { committed: completed, tentative: '' };
+      }
+      return { ok: true, revision: ++revision, text };
+    },
+    async finish() {
+      await flush();
+      return { ok: true, text: completed };
+    },
   };
+}
+
+async function runStreamMode() {
+  let model;
+  let recording;
+  async function handle(msg) {
+    switch (msg.kind) {
+      case 'load': {
+        const acceleration = msg.acceleration || 'auto';
+        try { model = await load(msg.path, acceleration); }
+        catch (error) {
+          if (acceleration !== 'auto') throw error;
+          model = await load(msg.path, 'cpu');
+        }
+        return { ok: true, backend: model.backend || 'cpu', supportsStreaming: Boolean(model.capabilities?.supportsStreaming) };
+      }
+      case 'begin':
+        recording?.dispose();
+        recording = await beginRecording(model, msg);
+        return { ok: true };
+      case 'feed':
+        return recording.feed(decodePcmBase64(msg.pcm));
+      case 'finish': {
+        const result = await recording.finish();
+        recording.dispose();
+        recording = undefined;
+        return result;
+      }
+      default: throw new Error('Unknown worker command');
+    }
+  }
 
   let buffer = '';
   process.stdin.setEncoding('utf8');
-  for await (const chunk of process.stdin) {
-    buffer += chunk;
-    let idx;
-    while ((idx = buffer.indexOf('\n')) !== -1) {
-      const line = buffer.slice(0, idx).trim();
-      buffer = buffer.slice(idx + 1);
-      if (!line) continue;
-      try {
-        const msg = JSON.parse(line);
-        if (msg.kind === 'load') {
-          modelPath = msg.path;
-          acceleration = msg.acceleration || 'auto';
-          cpu = acceleration === 'cpu';
-          try { model = await load(modelPath, acceleration); }
-          catch (error) {
-            if (acceleration !== 'auto') throw error;
-            model = await load(modelPath, 'cpu');
-            cpu = true;
-          }
-          reply({
-            ok: true,
-            backend: model.backend || 'cpu',
-            supportsStreaming: Boolean(model.capabilities?.supportsStreaming),
-          });
-        } else if (msg.kind === 'begin') {
-          resetStream();
-          streamOptions = nativeOptions(model, msg.options || {});
-          filterSilence = Boolean(msg.filterSilence);
-          vadPath = msg.vadPath;
-          revision = 0;
-          bufferedChunks = [];
-          bufferedSamples = 0;
-          lastTranscribedSamples = 0;
-          lastCommitted = '';
-          nativeStreaming = Boolean(model.capabilities?.supportsStreaming && typeof model.createSession === 'function');
-          if (nativeStreaming) {
-            session = model.createSession();
-            stream = await session.stream(streamOptions);
-          }
-          reply({ ok: true });
-        } else if (msg.kind === 'feed') {
-          const pcm = decodePcmBase64(msg.pcm);
-          if (nativeStreaming) {
-            const update = await stream.feed(pcm);
-            if (update?.committedChanged || update?.tentativeChanged) {
-              revision += 1;
-              const text = stream.text || { committed: '', tentative: '' };
-              reply({ ok: true, revision, text: { committed: text.committed || '', tentative: text.tentative || '' } });
-            } else {
-              reply({ ok: true, revision, text: null });
-            }
-          } else {
-            bufferedChunks.push(pcm);
-            bufferedSamples += pcm.length;
-            if (bufferedSamples - lastTranscribedSamples >= 16000) {
-              const combined = new Float32Array(bufferedSamples);
-              let pos = 0;
-              for (const part of bufferedChunks) { combined.set(part, pos); pos += part.length; }
-              const inputPcm = (filterSilence && vadPath) ? await filterSilenceWithVad(combined, vadPath) : combined;
-              const text = inputPcm.length > 0 ? await transcribe(model, inputPcm, streamOptions) : '';
-              lastTranscribedSamples = bufferedSamples;
-              if (text !== lastCommitted) {
-                lastCommitted = text;
-                revision += 1;
-                reply({ ok: true, revision, text: { committed: text, tentative: '' } });
-              } else {
-                reply({ ok: true, revision, text: null });
-              }
-            } else {
-              reply({ ok: true, revision, text: null });
-            }
-          }
-        } else if (msg.kind === 'finish') {
-          let text = '';
-          if (nativeStreaming) {
-            if (typeof stream?.finish === 'function') {
-              const res = await stream.finish();
-              text = typeof res === 'string' ? res : (res?.text ?? stream.text?.committed ?? '');
-            } else {
-              text = stream?.text?.committed ?? '';
-            }
-          } else {
-            const combined = new Float32Array(bufferedSamples);
-            let pos = 0;
-            for (const part of bufferedChunks) { combined.set(part, pos); pos += part.length; }
-            const inputPcm = (filterSilence && vadPath) ? await filterSilenceWithVad(combined, vadPath) : combined;
-            text = inputPcm.length > 0 ? await transcribe(model, inputPcm, streamOptions) : '';
-          }
-          resetStream();
-          reply({ ok: true, text: text.trim() });
-        } else {
-          reply({ ok: false, error: 'Unknown worker command' });
-        }
-      } catch (error) {
-        reply({ ok: false, error: String(error) });
+  try {
+    for await (const chunk of process.stdin) {
+      buffer += chunk;
+      let idx;
+      while ((idx = buffer.indexOf('\n')) !== -1) {
+        if (idx > 300000) throw new Error('Worker command too large');
+        const line = buffer.slice(0, idx).trim();
+        buffer = buffer.slice(idx + 1);
+        if (!line) continue;
+        const reply = await handle(JSON.parse(line));
+        if (!process.stdout.write(JSON.stringify(reply) + '\n')) await once(process.stdout, 'drain');
       }
+      if (buffer.length > 300000) throw new Error('Worker command too large');
     }
+  } catch (error) {
+    process.stdout.write(JSON.stringify({ ok: false, error: String(error) }) + '\n');
+  } finally {
+    recording?.dispose();
   }
 }
 

@@ -286,7 +286,7 @@ fn parse(source: &str, instance: &str, path: &Path, project: &str) -> Option<Tra
     let created = messages[0].2.clone();
     let model = model.unwrap_or_else(|| {
         match source {
-            "codex" => "gpt-6-astra",
+            "codex" => crate::provider::discovery::DEFAULT_CODEX_MODEL,
             "claudeAgent" => "claude-opus-5-5",
             _ => "default",
         }

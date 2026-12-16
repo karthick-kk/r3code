@@ -2644,6 +2644,18 @@ export const SETTINGS_PANELS: SettingsPanelDef[] = [
             "scope": "client"
           },
           {
+            "id": "thread-groups",
+            "title": "Thread groups",
+            "description": "Keep this machine's related threads together in the sidebar, with threads from other projects and machines. Its agents can read and change groups. Turn it on for each machine. While off, its threads keep their groups but nothing shows them.",
+            "control": "switch",
+            "field": "threadGroupsEnabled",
+            "default": "false",
+            "options": null,
+            "placeholder": null,
+            "target": null,
+            "scope": "server"
+          },
+          {
             "id": "guest-links",
             "title": "Guest links",
             "description": "Share a thread with a guest who watches it live in a browser and sends messages you approve. Needs T3 Connect: sign in and link this machine in Sharing & access. Turning it off stops every guest link.",
@@ -4216,6 +4228,7 @@ export interface SettingsSearchItem {
   desktopOnly?: boolean;
   environmentOnly?: boolean;
   fastWorktreeCheckoutOnly?: boolean;
+  threadGroupsOnly?: boolean;
   localBackendManagementOnly?: boolean;
   localEnvironmentOnly?: boolean;
   macOnly?: boolean;
@@ -4269,6 +4282,7 @@ export const SETTINGS_SEARCH_ITEMS: SettingsSearchItem[] = [
   {"id": "auto-resume-limited-threads", "title": "Resume after usage limits", "to": "/settings/threads", "searchTerms": ["usage quota rate limit reset recover continue"]},
   {"id": "working-shelf", "title": "Working section", "to": "/settings/general", "searchTerms": ["hide fold running monitoring threads inbox sidebar shelf"]},
   {"id": "boring-sidebar", "title": "Boring sidebar (group by project)", "to": "/settings/labs", "searchTerms": ["beta folders project tree classic sidebar"]},
+  {"id": "thread-groups", "title": "Thread groups", "to": "/settings/labs", "scope": "environment-defaults", "threadGroupsOnly": true, "searchTerms": ["beta group related threads sidebar machines"]},
   {"id": "boring-sidebar-multiline", "title": "Two-line folder rows", "to": "/settings/labs", "targetId": "boring-sidebar", "searchTerms": ["beta boring sidebar folder rows multiline branch pull request details"]},
   {"id": "tool-call-visibility", "title": "Tool calls in chat", "to": "/settings/chat", "searchTerms": ["hide tool calls commands edits searches work log activity quiet chat zen final answers only"]},
   {"id": "screen-reader-announcements", "title": "Screen reader announcements", "to": "/settings/chat", "searchTerms": ["accessibility a11y screen reader nvda jaws voiceover orca narrator speech announce read aloud messages activity steps"]},

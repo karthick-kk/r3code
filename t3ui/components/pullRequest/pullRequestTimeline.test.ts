@@ -19,7 +19,7 @@ const activity = parseActivity({
     { id: "rc1", kind: "review-comment", body: "nit", path: "a.ts", createdAt: "2026-01-06T00:00:00Z", author: author("fay"), url: "https://x/rc1" },
   ],
   reviewThreads: [{
-    id: "t1", path: "a.ts", line: 3, side: "right", isResolved: true, isOutdated: true, commentCount: 5, nextCommentsCursor: "next",
+    id: "t1", path: "a.ts", line: 3, side: "right", isResolved: true, isOutdated: true, canResolve: false, commentCount: 5, nextCommentsCursor: "next",
     comments: [
       { id: "rc1", body: "nit", createdAt: "2026-01-06T00:00:00Z", author: author("fay") },
       { id: "rc2", body: "fixed", createdAt: "2026-01-06T01:00:00Z", author: author("ann") },
@@ -43,7 +43,7 @@ test("a review thread is one event holding its replies and what the host did not
   const items = timelineConversationItems(activity.comments, activity.reviewThreads);
   expect(items.map((item) => item.id)).toEqual(["c1", "c2", "r1", "t1"]);
   const thread = buildPullRequestTimelineEvents(detail, activity).find((event) => event.id === "rc1")!;
-  expect(thread.thread).toMatchObject({ path: "a.ts", line: 3, isResolved: true, isOutdated: true, moreReplies: 3, hasMoreReplies: true, url: "https://x/rc1" });
+  expect(thread.thread).toMatchObject({ id: "t1", path: "a.ts", line: 3, isResolved: true, isOutdated: true, canResolve: false, moreReplies: 3, hasMoreReplies: true, url: "https://x/rc1" });
   expect(thread.thread?.replies.map((reply) => reply.id)).toEqual(["rc2"]);
   // The reply came from the thread alone, so it is normalised as the host's review comment.
   expect(thread.thread?.replies[0]?.comment?.kind).toBe("review-comment");

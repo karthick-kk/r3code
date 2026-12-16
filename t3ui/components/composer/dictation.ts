@@ -6,6 +6,7 @@
 // Where the client can record audio (desktop/audioCapture.ts), dictation records and sends the clip to the destination
 // the person chose in Settings > Voice instead, as the reference does; the system recognizer stays for clients without.
 import { signal } from "nsh";
+import { followWav, type ReadFileRange, type SpeechStreamText } from "./liveSpeech";
 
 export type VoicePhase = "idle" | "preparing" | "recording" | "transcribing" | "error";
 export interface VoiceState { phase: VoicePhase; error: string | null; errorAction: "retry" | "settings" | null }
@@ -81,30 +82,38 @@ interface SessionLike {
 }
 export interface SpeechLike { available(): Promise<boolean>; start(options?: { lang?: string | null; interim?: boolean | null } | null): SessionLike }
 
-/** VoiceRecorder + the granted destination's transcriber (client-runtime voice-input): records the microphone, then sends
- * the clip as 16 kHz PCM to the environment's model or its cloud provider. */
+interface Recording { path: string; seconds?: number; pcm: () => Promise<Uint8Array> }
+interface Capture { stop: () => Promise<void>; done: Promise<Recording>; path?: string }
+
+/** VoiceRecorder + the granted destination's transcriber. Only environment grants on range-capable hosts stream. */
 export interface RecorderLike {
   available(): boolean;
-  start(options: { maxSeconds: number; onStart: () => void; onLevel: (level: number, seconds: number) => void }): Promise<{ stop: () => Promise<void>; done: Promise<{ path: string; pcm: () => Promise<Uint8Array> }>; path?: string }>;
-  transcribe(pcm: Uint8Array): Promise<string>;
-  /** browserVoiceInput's streaming: when the destination streams, a live session the recording's PCM is fed to while it is
-   * recorded; its updates are the live preview and `finish` the transcript. Null when it does not stream. */
-  live?: (onText: (text: { committed: string; tentative: string }) => void, onError: (error: Error) => void) => Promise<LiveStream | null>;
-  /** Reads the recording's PCM written since the last call (the growing WAV). */
-  follow?: (path: string) => { poll: () => Promise<Uint8Array> };
+  canSend?: () => boolean;
+  start(options: { maxSeconds: number; onStart: () => void; onLevel: (level: number, seconds: number) => void }): Promise<Capture>;
+  transcribe(pcm: Uint8Array, signal: AbortSignal): Promise<string>;
+  readFileRange?: ReadFileRange | null;
+  live?: (onText: (text: SpeechStreamText) => void, onError: (error: Error) => void, signal: AbortSignal) => Promise<LiveStream | null>;
   discard(path: string): void;
 }
 
-export interface LiveStream { feed: (pcm: Uint8Array) => void; finish: () => Promise<string>; cancel: () => void }
+export interface LiveStream {
+  audioEncoding: "pcm16" | "float32";
+  feed: (pcm: Uint8Array) => void | Promise<void>;
+  finish: () => Promise<string>;
+  cancel: () => void;
+}
 
-/** VOICE_RECORDING_LIMIT_SECONDS. */
+/** The HTTP upload limit still applies to cloud, older hosts and older environments. */
 export const VOICE_RECORDING_LIMIT_SECONDS = 5 * 60;
+const MAX_BATCH_BYTES = 16_000 * 4 * VOICE_RECORDING_LIMIT_SECONDS;
+// The native recorders need a finite stop time. At 64,000 bytes/s this stays below RIFF's 32-bit size ceiling.
+const MAX_WAV_SECONDS = 18 * 60 * 60;
 
 export interface DictationDeps {
   speech: SpeechLike;
   /** Present on a client that can record audio: dictation goes to the person's chosen destination, as the reference's;
    * the system recognizer is used only without it. */
-  recorder?: RecorderLike;
+  recorder?: RecorderLike | (() => RecorderLike | null);
   /** `voiceAudioChoice`: whether the person allowed dictation (a grant), turned it off, or never chose. */
   choice: () => "granted" | "off" | "unset";
   language: () => string;
@@ -146,84 +155,155 @@ export function createDictation(deps: DictationDeps): Dictation {
   let discard = false;
   let startedCaret = 0;
   const fail = (error: string, errorAction: "retry" | "settings" | null) => { state.set({ phase: "error", error, errorAction }); preview.set(null); session = null; };
-  // The recording path: preparing, recording (the level drives the waveform), transcribing, then the transcript.
-  let capture: { stop: () => Promise<void> } | null = null;
+  let capture: { stop: () => void; cancel: () => void } | null = null;
   let level = 0;
   const recordToDestination = async (recorder: RecorderLike, thread: string) => {
-    startedFor = thread; discard = false; startedCaret = deps.caret();
-    let started: Awaited<ReturnType<RecorderLike["start"]>>;
-    try {
-      started = await recorder.start({
-        maxSeconds: VOICE_RECORDING_LIMIT_SECONDS,
-        onStart: () => { if (!discard) state.set({ phase: "recording", error: null, errorAction: null }); },
-        onLevel: (next) => { level = next; activity.update((count) => count + 1); },
-      });
-    } catch (cause) {
-      const code = (cause as { code?: string } | null)?.code;
-      fail(code === "not-allowed" || code === "ERR_ACCESS_DENIED" ? MICROPHONE_PERMISSION_ERROR : "Could not start voice recording.", code === "not-allowed" || code === "ERR_ACCESS_DENIED" ? "settings" : "retry");
-      return;
-    }
-    capture = started;
-    // Live text: the PCM written so far goes to the destination every 250 ms; its updates are the preview.
+    const caret = deps.caret();
+    const controller = new AbortController();
+    const { signal } = controller;
+    let started: Capture | undefined;
+    let recording: Recording | undefined;
     let stream: LiveStream | null = null;
     let streamFailed = false;
-    let pumping: ReturnType<typeof setInterval> | null = null;
-    const follower = started.path && recorder.follow ? recorder.follow(started.path) : null;
-    if (recorder.live && follower) {
-      try {
-        stream = await recorder.live(
-          (text) => { activity.update((count) => count + 1); preview.set({ committed: text.committed, tentative: text.tentative }); },
-          () => { streamFailed = true; },
-        );
-      } catch { stream = null; }
-      if (stream) {
-        let busy = false;
-        pumping = setInterval(() => {
-          if (busy || streamFailed) return;
-          busy = true;
-          void follower.poll().then((pcm) => { if (pcm.byteLength) stream!.feed(pcm); }).finally(() => { busy = false; });
-        }, 250);
-      }
-    }
-    const stopPumping = () => { if (pumping) clearInterval(pumping); pumping = null; };
-    let recording: { path: string; pcm: () => Promise<Uint8Array> };
-    try { recording = await started.done; } catch (cause) {
-      capture = null;
+    let elapsed = 0;
+    let shortDeadline = 0;
+    let shortStop: ReturnType<typeof setTimeout> | undefined;
+    let stopRequested = false;
+    let stopSent = false;
+    let pumping: ReturnType<typeof setInterval> | undefined;
+    let pending: Promise<void> | undefined;
+    const stopPumping = () => {
+      if (pumping !== undefined) clearInterval(pumping);
+      if (shortStop !== undefined) clearTimeout(shortStop);
+    };
+    const stop = () => {
+      stopRequested = true;
+      if (!started || stopSent || recording) return;
+      stopSent = true;
+      void started.stop().catch(() => { stopSent = false; }); // Retry on the next level report.
+    };
+    const cancel = () => { controller.abort(); stopPumping(); stream?.cancel(); stop(); };
+    const current = { stop, cancel };
+    capture = current;
+    const allowed = () => !signal.aborted && deps.choice() === "granted" && (recorder.canSend?.() ?? true);
+    const requireConsent = () => { if (!allowed()) throw new Error("Voice consent was revoked."); };
+    const streamError = () => {
+      if (streamFailed || signal.aborted) return;
+      streamFailed = true;
       stopPumping();
       stream?.cancel();
       preview.set(null);
-      if (discard) { state.set(IDLE); return; }
-      const code = (cause as { code?: string } | null)?.code;
-      if (code === "no-speech") fail("No speech was detected.", "retry");
-      else if (code === "not-allowed") fail(MICROPHONE_PERMISSION_ERROR, "settings");
-      else fail("Could not start voice recording.", "retry");
-      return;
-    }
-    capture = null;
-    stopPumping();
-    if (discard) { stream?.cancel(); preview.set(null); recorder.discard(recording.path); state.set(IDLE); return; }
-    state.set({ phase: "transcribing", error: null, errorAction: null });
-    let text = "";
-    try {
-      if (stream && !streamFailed) {
-        // The tail written after the last poll, then finish: the stream's final transcript.
-        const tail = await follower!.poll();
-        if (tail.byteLength) stream.feed(tail);
-        text = (await stream.finish()).trim();
-      } else {
-        stream?.cancel();
-        text = (await recorder.transcribe(await recording.pcm())).trim();
+      // Restore the batch deadline if a long stream disconnects, even if the level file stops updating.
+      if (shortDeadline && !recording) {
+        const remaining = shortDeadline - Date.now();
+        if (!allowed() || elapsed >= VOICE_RECORDING_LIMIT_SECONDS || remaining <= 0) stop();
+        else shortStop = setTimeout(stop, remaining);
       }
-    } catch { preview.set(null); recorder.discard(recording.path); if (!discard) fail("Could not transcribe this recording.", "retry"); else state.set(IDLE); return; }
-    preview.set(null);
-    recorder.discard(recording.path);
-    if (discard) { state.set(IDLE); return; }
-    if (deps.removeFillers()) text = removeFillerWords(text);
-    if (!text) { fail("No speech was detected.", "retry"); return; }
-    if (deps.threadId() !== startedFor) { fail("This draft is no longer available.", null); return; }
-    const result = insertTranscript(deps.prompt(), Math.min(deps.caret(), deps.prompt().length) || startedCaret, text);
-    deps.insert(result.text, result.caret);
-    state.set(IDLE);
+    };
+    try {
+      requireConsent();
+      const read = recorder.readFileRange;
+      if (read && recorder.live) {
+        // Decide the capture limit before starting either native recorder. A failed probe/ticket stays short.
+        try {
+          stream = await recorder.live((text) => {
+            if (streamFailed || !allowed()) return;
+            activity.update((count) => count + 1);
+            preview.set(text);
+          }, streamError, signal);
+        } catch { stream = null; }
+        requireConsent();
+      }
+      const longStream = !!read && !streamFailed && stream?.audioEncoding === "pcm16";
+      if (longStream) shortDeadline = Date.now() + VOICE_RECORDING_LIMIT_SECONDS * 1000;
+      started = await recorder.start({
+        maxSeconds: longStream ? MAX_WAV_SECONDS : VOICE_RECORDING_LIMIT_SECONDS,
+        onStart: () => { if (!stopRequested && allowed()) state.set({ phase: "recording", error: null, errorAction: null }); },
+        onLevel: (next, seconds) => {
+          elapsed = Math.max(elapsed, seconds);
+          if (!allowed()) { streamError(); stop(); return; }
+          if (stopRequested || (streamFailed && seconds >= VOICE_RECORDING_LIMIT_SECONDS)) { stop(); return; }
+          level = next;
+          activity.update((count) => count + 1);
+        },
+      });
+      if (stopRequested || !allowed()) stop();
+      const follower = stream && started.path && read ? followWav(started.path, read) : null;
+      const pump = async (final: boolean) => {
+        if (!stream || !follower || streamFailed || !allowed()) return false;
+        const pcm = await follower.poll(final);
+        if (!pcm.byteLength || streamFailed || !allowed()) return false;
+        await stream.feed(pcm);
+        return true;
+      };
+      if (stream && !follower) streamError();
+      if (follower && !streamFailed && allowed()) {
+        pumping = setInterval(() => {
+          if (!allowed()) { streamError(); stop(); return; }
+          if (!pending) pending = pump(false).then(() => {}, streamError).finally(() => { pending = undefined; });
+        }, 250);
+      }
+      recording = await started.done;
+      stopPumping();
+      if (signal.aborted) return;
+      state.set({ phase: "transcribing", error: null, errorAction: null });
+      // The last live read may still own the cursor or be waiting for the two-frame window.
+      await pending;
+      requireConsent();
+      let text: string | undefined;
+      if (stream && follower && !streamFailed) {
+        try {
+          // Cached reads and quick acknowledgements may all resolve in one JS turn. Yield to the UI and cancel.
+          let yieldedAt = Date.now();
+          while (await pump(true)) {
+            if (Date.now() - yieldedAt >= 16) {
+              await new Promise<void>((resolve) => setTimeout(resolve, 0));
+              yieldedAt = Date.now();
+            }
+          }
+          requireConsent();
+          if (!streamFailed) text = await stream.finish();
+        } catch { streamError(); }
+      }
+      if (text === undefined) {
+        requireConsent();
+        // A failed stream cannot become an unbounded batch read, even when the recorder reports no duration.
+        const seconds = Math.max(elapsed, recording.seconds ?? 0);
+        let pcm: Uint8Array | null = null;
+        if (stream) {
+          if (follower && seconds <= VOICE_RECORDING_LIMIT_SECONDS) pcm = await follower.batch(MAX_BATCH_BYTES, requireConsent);
+        } else if (seconds <= VOICE_RECORDING_LIMIT_SECONDS + 1) {
+          // Allow one final buffer from a native recorder started with the short deadline.
+          pcm = await recording.pcm();
+        }
+        requireConsent();
+        if (!pcm) { fail("Voice recording was interrupted.", "retry"); return; }
+        text = await recorder.transcribe(pcm.subarray(0, MAX_BATCH_BYTES), signal);
+      }
+      requireConsent();
+      text = text.trim();
+      if (deps.removeFillers()) text = removeFillerWords(text);
+      if (!text) { fail("No speech was detected.", "retry"); return; }
+      if (deps.threadId() !== thread) { fail("This draft is no longer available.", null); return; }
+      const result = insertTranscript(deps.prompt(), Math.min(deps.caret(), deps.prompt().length) || caret, text);
+      deps.insert(result.text, result.caret);
+      state.set(IDLE);
+    } catch (cause) {
+      if (signal.aborted) return;
+      const code = (cause as { code?: string } | null)?.code;
+      if (!allowed()) fail("Voice transcription is not available.", "settings");
+      else if (recording) fail("Could not transcribe this recording.", "retry");
+      else if (code === "no-speech") fail("No speech was detected.", "retry");
+      else if (code === "not-allowed" || code === "ERR_ACCESS_DENIED") fail(MICROPHONE_PERMISSION_ERROR, "settings");
+      else fail("Could not start voice recording.", "retry");
+    } finally {
+      controller.abort();
+      stopPumping();
+      stream?.cancel();
+      const path = recording?.path ?? started?.path;
+      if (path) recorder.discard(path);
+      if (capture === current) { capture = null; preview.set(null); }
+    }
   };
 
   return {
@@ -234,7 +314,8 @@ export function createDictation(deps: DictationDeps): Dictation {
       const thread = deps.threadId();
       if (!thread) { fail("This draft is no longer available.", null); return; }
       state.set({ phase: "preparing", error: null, errorAction: null });
-      if (deps.recorder?.available()) { await recordToDestination(deps.recorder, thread); return; }
+      const recorder = typeof deps.recorder === "function" ? deps.recorder() : deps.recorder;
+      if (recorder?.available()) { await recordToDestination(recorder, thread); return; }
       let available = false;
       try { available = await deps.speech.available(); } catch { available = false; }
       if (!available) { fail("Voice transcription is not available.", "settings"); return; }
@@ -270,13 +351,13 @@ export function createDictation(deps: DictationDeps): Dictation {
       });
     },
     confirm() {
-      if (capture && state().phase === "recording") { state.set({ phase: "transcribing", error: null, errorAction: null }); void capture.stop(); return; }
+      if (capture && state().phase === "recording") { state.set({ phase: "transcribing", error: null, errorAction: null }); capture.stop(); return; }
       if (session && state().phase === "recording") { state.set({ phase: "transcribing", error: null, errorAction: null }); session.stop(); }
     },
     cancel() {
       if (state().phase === "error") { state.set(IDLE); return; }
+      if (capture) { capture.cancel(); capture = null; preview.set(null); state.set(IDLE); return; }
       discard = true;
-      if (capture) { void capture.stop(); return; }
       if (session) session.abort(); else state.set(IDLE);
     },
     level: () => level,

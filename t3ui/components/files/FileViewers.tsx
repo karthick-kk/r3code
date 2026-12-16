@@ -90,7 +90,7 @@ export function NotebookView(props: { text: string }) {
 /** A font sample or rendered HTML in a WebView; it steps aside, like every native view, while an overlay is open. The GPUI
  * host takes a page only as an HTML string: a font is inlined (FontViewer's 10 MB bound and errors), an HTML file is its own
  * text (relative resources do not resolve). PDFs and audio have their own viewers (DocumentViewer, AudioFileView). */
-export function HostedFileView(props: { kind: "pdf" | "audio" | "font" | "html"; cwd: string; relativePath: string; revision?: () => number; onFailure: (message: string) => void; readBytes?: (cwd: string, relativePath: string, maxBytes: number) => Promise<Uint8Array> }) {
+export function HostedFileView(props: { kind: "pdf" | "audio" | "font" | "html"; cwd: string; relativePath: string; revision?: () => string | null; onFailure: (message: string) => void; readBytes?: (cwd: string, relativePath: string, maxBytes: number) => Promise<Uint8Array> }) {
   const ownRect = signal<PageRect | null>(null);
   let host: { measure(): Promise<any> } | undefined;
   const occluded = () => panelViewOccluded(ownRect());

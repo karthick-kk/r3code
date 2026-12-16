@@ -5,16 +5,17 @@
 import { claimThreadUndoShortcut, releaseThreadUndoShortcut, setThreadUndoRunner } from "./threadUndoClaim";
 import { forgetThreadPanel } from "../rightPanel/panelState";
 import { announce, Clipboard, signal } from "nsh";
-import { releaseThreadDraft } from "../../store";
+import { releaseThreadDraft, sidebarOpen, threadById, toggleSidebar } from "../../store";
 import { allProjects, allThreads, backendStatus, createThread, openSettings, openThread, openThreadById, requestBackend, restoreThread, settingValue, setThreadPinned, renameThread, archiveThread } from "../../store";
 import { fallbackThreadIdAfterDelete } from "./threadSort";
 import { confirmOrphanedWorktree, sideChatsOfDeletedThread } from "./threadFamilyDelete";
-import type { Thread } from "../../store";
+import type { Thread, ThreadGroup } from "../../store";
+import { canGroupThread, threadGroupDialog, visibleThreadGroup } from "./threadGroups";
 import { validWorkspaceStrategy } from "../../backend/launch";
 import { runCommand, shortcutLabel } from "../../commands/registry";
 import { confirm as askConfirm, errorToast, showToast } from "../toast";
 import { showSidebarProjectSettings } from "../SidebarProjectSettingsState";
-import { canSnooze, isSnoozed } from "./threadStatus";
+import { canSnooze, isSnoozed, resolveSection } from "./threadStatus";
 import { clearThreadSelection, removeFromSelection } from "./threadSelection";
 import { canTurnThreadIntoProject, configLoaded, environmentId, hostedThreadLink, isScratchProjectPath, scratchWorkspaceRoot, supportsAutoSettleOptOut } from "./serverFacts";
 import { archiveBlockedReason, orphanedWorktreePath, removeWorktreeAfterDelete, shouldAskToDeleteWorktree, THREAD_ACTION_ERRORS, worktreeDeleteQuestion } from "./threadWorktreeCleanup";
@@ -26,6 +27,7 @@ import { serverManagedPolicy, serverSettings } from "../../pages/settings/settin
 
 export type ThreadMenuId =
   | "find" | "share-guest" | "new-thread-on-branch" | "pin" | "unpin" | "settle" | "unsettle" | "snooze" | `snooze:${string}`
+  | "group" | "ungroup"
   | "unsnooze" | "rename" | "regenerate-title" | "mark-unread" | "copy" | "copy-path" | "copy-branch"
   | "copy-thread" | "copy-thread-id" | "project-settings" | "archive" | "delete"
   | "filter-by-project" | "turn-into-project" | "auto-settle" | "auto-settle:enabled" | "auto-settle:disabled"
@@ -52,6 +54,8 @@ export interface ThreadMenuState {
   isSettled: boolean;
   isSnoozed: boolean;
   canSnoozeNow: boolean;
+  /** Undefined when this machine does not offer thread groups. */
+  grouped?: boolean;
   /** The thread header offers Find in thread when a handler is registered for the find command. */
   canFind?: boolean;
   /** Guest links are on for this environment (canShareWithGuest). */
@@ -101,6 +105,8 @@ export function buildThreadMenu(state: ThreadMenuState): ThreadMenuItem[] {
           ],
         }]
       : []),
+    ...(state.grouped !== undefined ? [{ id: "group" as const, label: state.grouped ? "Move to group…" : "Add to group…", icon: "layers" }] : []),
+    ...(state.grouped ? [{ id: "ungroup" as const, label: "Remove from group", icon: "x" }] : []),
     { id: "rename", label: "Rename thread", icon: "pencil", separatorBefore: true },
     ...(state.supports.titleRegeneration
       ? [{
@@ -189,6 +195,35 @@ export function dispatchThreadCommand(command: Record<string, unknown>): Promise
  */
 const serverCapabilitiesUnknown = () => backendStatus() === "connected" && !configLoaded();
 const refuse = (message: string) => Promise.reject(new Error(message));
+
+/** Only the next shell update changes the sidebar. The server compares both id and name against the chooser snapshot. */
+export function setThreadGroup(thread: Thread, group: ThreadGroup | null): Promise<unknown> {
+  if (!canGroupThread(thread)) return refuse("Thread groups are not available for this thread.");
+  return dispatchThreadCommand({ type: "thread.group.set", threadId: thread.id, group, expectedGroup: thread.group ?? null });
+}
+
+/** Pin active members only: pinning a snoozed thread would wake it. Unpin covers every loaded pin in the group. */
+export function groupPinTargets(members: Thread[], pin: boolean): Thread[] {
+  const now = Date.now();
+  return members.filter((thread) => pin ? resolveSection(thread, now, true) === "active" : thread.pinned);
+}
+
+export async function setGroupPinned(group: ThreadGroup, members: Thread[], pin: boolean): Promise<void> {
+  const targets = groupPinTargets(members, pin);
+  if (!pin && settingValue("confirmThreadUnpin") === true &&
+    !await askConfirm(`Unpin group "${group.name}"?\nThis will move its pinned threads out of your pinned section.`)) return;
+  // Each new pin goes to the top. Keep the order shown in the picker.
+  if (pin) targets.reverse();
+  for (const member of targets) {
+    const current = threadById(member.id);
+    if (!current || !canGroupThread(current) || visibleThreadGroup(current)?.id !== group.id) {
+      throw new Error("The group changed. Check its members and try again.");
+    }
+    if (!groupPinTargets([current], pin).length) continue;
+    await dispatchThreadCommand({ type: pin ? "thread.pin" : "thread.unpin", threadId: current.id });
+    expireThreadUndos(current.id, ["pin", "settle", "snooze"]);
+  }
+}
 
 export function settleThread(id: string): Promise<unknown> {
   if (serverCapabilitiesUnknown()) return refuse(THREAD_ACTION_ERRORS.settleUnsupported);
@@ -491,6 +526,15 @@ export async function runThreadAction(id: ThreadMenuId, context: ThreadActionCon
     case "unsettle":
       await unsettleThread(thread.id).catch(fail("Failed to un-settle thread"));
       return;
+    case "group":
+      if (!canGroupThread(thread)) return;
+      // The thread title uses this same menu, even when the sidebar (which hosts the dialog) is closed.
+      if (!sidebarOpen()) toggleSidebar();
+      threadGroupDialog.set({ kind: "choose", thread });
+      return;
+    case "ungroup":
+      if (thread.group) await setThreadGroup(thread, null).catch(fail("Failed to remove thread from group"));
+      return;
     case "rename":
       context.startRename();
       return;
@@ -609,6 +653,7 @@ export function threadMenuState(input: {
     hasPath: Boolean(thread.path) || input.hasProject,
     hasProject: input.hasProject,
     canFind: input.canFind === true,
+    ...(canGroupThread(thread) ? { grouped: !!thread.group } : {}),
     canShareWithGuest: canShareWithGuest({ settings: serverSettings(), managedPolicy: serverManagedPolicy(), connected: input.connected }),
     isPinned: thread.pinned,
     isSettled: meta?.settled === true,

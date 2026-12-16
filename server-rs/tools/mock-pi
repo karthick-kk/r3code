@@ -6,8 +6,8 @@ fixture_env=os.environ.get('T3_PI_FIXTURE')
 if fixture_env:
     fixture=Path(fixture_env)
 else:
-    from _compare_paths import resolve_original_repo
-    fixture=resolve_original_repo(Path(__file__).resolve().parents[1])/'apps/server/src/orchestration-v2/testkit/fixtures/simple/pi_transcript.ndjson'
+    # Same sibling checkout as tools/build_identity.py, not a private comparison helper.
+    fixture=Path(__file__).resolve().parents[3]/'t3code/apps/server/src/orchestration-v2/testkit/fixtures/simple/pi_transcript.ndjson'
 entries=[json.loads(line) for line in fixture.read_text().splitlines()]
 responses={}
 events=[]

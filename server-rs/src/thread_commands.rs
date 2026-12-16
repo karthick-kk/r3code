@@ -7,6 +7,8 @@ use crate::{
 use rusqlite::params;
 use serde_json::{json, Value};
 
+pub mod groups;
+
 pub struct CreateThread<'a> {
     pub command_id: &'a str,
     pub thread_id: &'a str,
@@ -84,6 +86,20 @@ pub fn create_thread_with_options(
     imported: Option<&Value>,
     title_renamed: bool,
 ) -> Result<CommitResult, ThreadCommitError> {
+    create_thread_with_group(bus, command, event_id, now, imported, title_renamed, None)
+}
+
+pub(crate) fn create_thread_with_group(
+    bus: &EventBus,
+    command: CreateThread<'_>,
+    event_id: &str,
+    now: &str,
+    imported: Option<&Value>,
+    title_renamed: bool,
+    group: Option<groups::ThreadGroup>,
+) -> Result<CommitResult, ThreadCommitError> {
+    // Unlike an edit, a create still succeeds when the beta has been switched off.
+    let group = group.filter(|_| groups::enabled(bus));
     bus.commit_with(|tx| {
         if let Some(receipt) = event_store::get_receipt(tx, command.command_id, "thread")? {
             return Ok((CommitResult { receipt, committed: false }, vec![]));
@@ -97,6 +113,7 @@ pub fn create_thread_with_options(
         let provider = command.model_selection.get("instanceId").and_then(Value::as_str).ok_or(ThreadCommitError::InvalidModelSelection)?;
         let mut payload = json!({"createdBy":command.created_by,"creationSource":command.creation_source,"id":command.thread_id,"projectId":command.project_id,"title":command.title,"providerInstanceId":provider,"modelSelection":command.model_selection,"runtimeMode":command.runtime_mode,"interactionMode":command.interaction_mode,"branch":command.branch,"worktreePath":command.worktree_path,"activeProviderThreadId":null,"pullRequests":[],"lineage":{"parentThreadId":null,"relationshipToParent":null,"rootThreadId":command.thread_id},"forkedFrom":null,"createdAt":now,"updatedAt":now,"archivedAt":null,"settledOverride":null,"settledAt":null,"snoozedUntil":null,"snoozedAt":null,"lastVisitedAt":null,"deletedAt":null});
         if title_renamed { payload["titleRenamed"] = json!(true); }
+        if let Some(group) = group { payload["group"] = json!(group); }
         if let Some(origin) = command.link_origin {
             payload["linkOrigin"] = origin.clone();
             if let Some(parent) = command.delegated_from { payload["delegatedFrom"] = parent.clone(); }

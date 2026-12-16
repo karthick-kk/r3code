@@ -1,7 +1,7 @@
 // Complete Issue detail panel (IssueDetailPanel.tsx): header crumbs, editable title, state switcher,
 // assignees & labels candidate pickers, markdown description with reactions, linked PRs, comments/events timeline,
 // and floating comment composer.
-import { effect, openUrl, Scroll, signal, Text, untracked, View } from "nsh";
+import { effect, keymap, openUrl, Scroll, signal, Text, untracked, View } from "nsh";
 import { Input, Menu, MenuItem } from "nsh/base";
 import { settingValue } from "../../store";
 import { createAnchor } from "../composer/Popover";
@@ -34,7 +34,6 @@ import {
   type IssueEvent,
   type IssueLabelCandidate,
   type IssueLinkedPullRequest,
-  type IssueReaction,
   type IssueRef,
 } from "./issueLogic";
 import {
@@ -50,10 +49,6 @@ import {
 
 function scheme(): Scheme {
   return settingValue("colorScheme") === "light" ? "light" : "dark";
-}
-
-function mapReactions(reactions?: readonly IssueReaction[]) {
-  return (reactions ?? []).map((r) => ({ content: r.content, count: r.count, viewerHasReacted: r.viewerReacted }));
 }
 
 function IssueLabelChip(props: { name: string; color: string | null }) {
@@ -91,6 +86,7 @@ export function IssueDetailPanel(props: {
   request?: RequestFn;
 }) {
   const editingTitle = signal(false);
+  const titleFocused = signal(false);
   const titleDraft = signal("");
   const editingBody = signal(false);
   const saving = signal(false);
@@ -148,7 +144,13 @@ export function IssueDetailPanel(props: {
     }
   };
 
+  effect(() => {
+    if (!editingTitle() || !titleFocused() || saving()) return;
+    return keymap.bind("escape", () => editingTitle.set(false), { when: "always" });
+  });
+
   async function saveTitle() {
+    if (saving()) return;
     const d = detail();
     const next = titleDraft().trim();
     if (!d || !next || next === d.title) {
@@ -347,14 +349,15 @@ export function IssueDetailPanel(props: {
                       disabled={saving()}
                       value={titleDraft()}
                       onChange={(event) => titleDraft.set(event.value)}
-                      onSubmitEditing={() => void saveTitle()}
-                      onKeyDown={(event) => { if (event.key === "Escape") editingTitle.set(false); }}
+                      onSubmit={() => void saveTitle()}
+                      onFocus={() => titleFocused.set(true)}
+                      onBlur={() => titleFocused.set(false)}
                       class="min-w-0 flex-1 rounded-md border border-input bg-card px-2 py-1 text-base font-semibold text-foreground"
                     />
-                    <View role="button" accessibilityLabel="Save title" onPress={() => void saveTitle()} class="h-7 flex-row items-center rounded-md border border-border px-2 hover:bg-accent-50">
+                    <View role="button" accessibilityLabel="Save title" disabled={saving()} onPress={() => void saveTitle()} class="h-7 flex-row items-center rounded-md border border-border px-2 hover:bg-accent-50">
                       <Text class="text-xs text-foreground">{saving() ? "Saving..." : "Save"}</Text>
                     </View>
-                    <View role="button" accessibilityLabel="Cancel editing title" onPress={() => editingTitle.set(false)} class="h-7 flex-row items-center rounded-md px-2 hover:bg-accent-50">
+                    <View role="button" accessibilityLabel="Cancel editing title" disabled={saving()} onPress={() => editingTitle.set(false)} class="h-7 flex-row items-center rounded-md px-2 hover:bg-accent-50">
                       <Text class="text-xs text-muted-foreground">Cancel</Text>
                     </View>
                   </View>
@@ -536,11 +539,13 @@ export function IssueDetailPanel(props: {
                   title="Description"
                   actions={
                     write.edit && !editingBody() ? (
-                      <PullRequestEditButton label="Edit description" hovered={descHover.hovered} onPress={() => editingBody.set(true)} />
+                      <View {...descHover.bind}>
+                        <PullRequestEditButton label="Edit description" hovered={descHover.hovered} onPress={() => editingBody.set(true)} />
+                      </View>
                     ) : undefined
                   }
                 >
-                  <View {...descHover.handlers} class="flex-col gap-2">
+                  <View {...descHover.bind} class="flex-col gap-2">
                     {editingBody() ? (
                       <PullRequestMarkdownEditor
                         value={d.body}
@@ -557,7 +562,7 @@ export function IssueDetailPanel(props: {
                     )}
                     {write.react || (d.reactions?.length ?? 0) > 0 ? (
                       <PullRequestReactionBar
-                        reactions={() => mapReactions(d.reactions)}
+                        reactions={() => d.reactions ?? []}
                         canReact={() => write.react}
                         onToggle={(content, reacted) => reactOnIssue(props.environmentId, { ...props.reference, content, reacted }, props.request)}
                         onFailed={(message) => showToast({ type: "error", title: message })}
@@ -636,7 +641,7 @@ export function IssueDetailPanel(props: {
                           <PullRequestCommentBody class="min-w-0" text={() => c.body} provider={d.tracker} />
                           {write.react || (c.reactions?.length ?? 0) > 0 ? (
                             <PullRequestReactionBar
-                              reactions={() => mapReactions(c.reactions)}
+                              reactions={() => c.reactions ?? []}
                               canReact={() => write.react}
                               onToggle={(content, reacted) => reactOnIssue(props.environmentId, { ...props.reference, subjectId: c.id, content, reacted }, props.request)}
                               onFailed={(message) => showToast({ type: "error", title: message })}

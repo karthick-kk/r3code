@@ -1,14 +1,16 @@
 // IssueTrackerSettings.tsx (#19274): standalone issue trackers (Linear, Jira) for one environment on
 // Settings > Source control. Connects each tracker with a credential and binds projects to its scopes.
-import { computed, effect, openUrl, signal, Text, token, View } from "nsh";
+import { computed, effect, openUrl, signal, Text, untracked, View } from "nsh";
 import { Input } from "nsh/base";
 import { SettingsButton, SettingsRow, SettingsSection, SettingsSelect } from "../../components/SettingsLayout";
 import { SettingsIcon } from "./SettingsIcon";
 import { SearchAnchor } from "./SearchAnchor";
-import { replaceIssueTrackersSnapshot, issueTrackerSummary, parseIssueTrackerConnections, type IssueTrackerConnection } from "../../components/issue/issueLogic";
-import { allProjects, backendStatus, requestBackend } from "../../store";
-import { currentScope, isProjectScope, scopeEnvironments } from "./scopeState";
-import { requestEnvironment } from "../../environments/connectionManager";
+import { issueTrackerSummary, type IssueTrackerConnection, type IssueTrackerConnectionList } from "../../components/issue/issueLogic";
+import { loadIssueTrackers, requestIssueBackend } from "../../components/issue/issueStore";
+import { PRIMARY_ROUTING_ENVIRONMENT } from "../../components/pullRequest/pullRequestRoutingInstall";
+import { parseScopedKey } from "../../environments/connectionManager";
+import { allProjects } from "../../store";
+import { currentScope, scopeEnvironments } from "./scopeState";
 
 const UNBOUND = "";
 
@@ -18,57 +20,62 @@ export function IssueTrackerSettings(props: {
   environmentId?: () => string;
   connected?: () => boolean;
 } = {}) {
-  const scope = () => currentScope();
-  const environments = () => scopeEnvironments();
-  const environment = computed(() => {
-    const cur = scope();
-    if (cur.kind === "environment") return environments().find((item) => item.environmentId === cur.environmentId && item.connected) ?? null;
-    if (cur.kind === "project") return environments().find((item) => cur.environmentIds.includes(item.environmentId) && item.connected) ?? null;
-    return environments().find((item) => item.connected) ?? null;
+  const envKey = computed(() => {
+    if (props.connected?.() === false) return null;
+    if (props.environmentId) return props.environmentId();
+    const scope = currentScope();
+    if (scope.kind === "project") return null;
+    return scopeEnvironments().find((item) => item.connected && scope.environmentIds.includes(item.environmentId))?.environmentId ?? null;
   });
-  const envKey = () => props.environmentId?.() ?? environment()?.environmentId ?? null;
-  const isPrimary = () => environment()?.isPrimary !== false;
-  const isConnected = () => props.connected?.() ?? backendStatus() === "connected";
-  const rpc = (method: string, payload: unknown) => {
-    if (props.request) return props.request(method, payload);
+  // The scope bar prefixes saved session IDs; issue RPCs and the tracker cache use the session ID itself.
+  const route = () => {
     const id = envKey();
-    if (!id || isPrimary()) return requestBackend(method, payload);
-    return requestEnvironment(id, method, payload);
+    if (!id || props.environmentId) return id;
+    return id.startsWith("saved:") ? id.slice("saved:".length) : PRIMARY_ROUTING_ENVIRONMENT;
   };
-  const data = signal<{ trackers: IssueTrackerConnection[]; bindings: Record<string, { tracker: string; scope: string }> } | null>(null);
+  const projects = props.projects ?? (() => allProjects().flatMap((project) => {
+    const scoped = parseScopedKey(project.id);
+    return (scoped?.environmentId ?? PRIMARY_ROUTING_ENVIRONMENT) === route()
+      ? [{ id: scoped?.localId ?? project.id, name: project.name }] : [];
+  }));
+  const rpc = (method: string, payload: unknown) => {
+    const id = route();
+    if (!id) return Promise.reject(new Error("No environment selected"));
+    return requestIssueBackend(id, method, payload, props.request);
+  };
+  const data = signal<IssueTrackerConnectionList | null>(null);
   const loading = signal(false);
+  let generation = 0;
 
-  async function reload(targetEnvId: string | null) {
-    if (!targetEnvId || !isConnected()) { data.set(null); return; }
+  async function reload() {
+    const version = ++generation;
+    const id = route();
+    if (!id) { loading.set(false); return; }
     loading.set(true);
     try {
-      const raw = await rpc("issueTrackers.list", {});
-      const parsed = parseIssueTrackerConnections(raw);
-      data.set(parsed);
-      replaceIssueTrackersSnapshot(targetEnvId, parsed);
+      // Only a scope change should reset the rows, not signals read by the transport.
+      const parsed = await untracked(() => loadIssueTrackers(id, props.request));
+      if (version === generation) data.set(parsed);
     } catch {
-      data.set(null);
+      if (version === generation) data.set(null);
     } finally {
-      loading.set(false);
+      if (version === generation) loading.set(false);
     }
   }
 
   effect(() => {
-    const id = envKey();
-    isConnected();
-    if (!id) { data.set(null); return; }
-    void reload(id);
+    data.set(null);
+    void reload();
   });
 
   const trackers = () => data()?.trackers ?? [];
   const bindings = () => data()?.bindings ?? {};
   const hasTrackers = computed(() => trackers().length > 0);
   const showLoading = computed(() => !hasTrackers() && loading());
-  const visible = computed(() => Boolean((props.request || !isProjectScope()) && envKey()));
 
   return (
     <>
-      {visible() ? (
+      {envKey() ? (
         showLoading() ? (
           <SearchAnchor path="/settings/source-control" id="issue-trackers">
             <SettingsSection title="Issue trackers">
@@ -83,10 +90,9 @@ export function IssueTrackerSettings(props: {
                   <TrackerRow
                     tracker={tracker}
                     bindings={bindings}
-                    environmentId={envKey()!}
-                    projects={props.projects ?? allProjects}
+                    projects={projects}
                     rpc={rpc}
-                    onChanged={() => void reload(envKey())}
+                    onChanged={() => void reload()}
                   />
                 )}
               </Each>
@@ -101,7 +107,6 @@ export function IssueTrackerSettings(props: {
 function TrackerRow(props: {
   tracker: () => IssueTrackerConnection;
   bindings: () => Record<string, { tracker: string; scope: string }>;
-  environmentId: string;
   projects: () => readonly { id: string; name: string }[];
   rpc: (method: string, payload: unknown) => Promise<unknown>;
   onChanged: () => void;
@@ -161,19 +166,13 @@ function TrackerRow(props: {
         <View class="gap-1 border-t border-border-50 pb-2 pt-1">
           <SettingsRow
             title={tracker().credential.label}
-            description={
-              <View class="gap-1">
-                <View class="flex-row flex-wrap items-center gap-1">
-                  <Text class="text-xs text-muted-foreground">Stored on the server.</Text>
-                  {tracker().credential.helpUrl ? (
-                    <Text role="link" accessibilityLabel={`Create ${tracker().displayName} credential`} class="text-xs text-primary underline" onPress={() => void openUrl(tracker().credential.helpUrl!).catch(() => undefined)}>
-                      Create one
-                    </Text>
-                  ) : null}
-                </View>
-                {failure() ? <Text class="text-xs text-destructive">{failure()}</Text> : null}
-              </View>
-            }
+            description="Stored on the server."
+            descriptionAction={tracker().credential.helpUrl ? (
+              <Text role="link" accessibilityLabel={`Create ${tracker().displayName} credential`} class="text-xs text-primary underline" onPress={() => void openUrl(tracker().credential.helpUrl!).catch(() => undefined)}>
+                Create one
+              </Text>
+            ) : null}
+            status={failure() ? <Text class="text-xs text-destructive">{failure()}</Text> : null}
             control={
               <View class="w-56 flex-row items-center gap-2">
                 <Input
@@ -196,7 +195,7 @@ function TrackerRow(props: {
             }
           />
           {showBindings() ? (
-            <ProjectBindings tracker={tracker} bindings={props.bindings} projects={props.projects} rpc={props.rpc} onChanged={props.onChanged} />
+            <ProjectBindings tracker={tracker} bindings={props.bindings} projects={props.projects} rpc={props.rpc} onChanged={props.onChanged} onFailure={(message) => failure.set(message)} />
           ) : null}
         </View>
       ) : null}
@@ -210,23 +209,28 @@ function ProjectBindings(props: {
   projects: () => readonly { id: string; name: string }[];
   rpc: (method: string, payload: unknown) => Promise<unknown>;
   onChanged: () => void;
+  onFailure: (message: string | null) => void;
 }) {
   const projects = () => props.projects();
-  const pendingId = signal<string | null>(null);
+  const pending = signal(false);
   const options = () => [
     { value: UNBOUND, label: "Not bound" },
     ...props.tracker().scopes.map((scope) => ({ value: scope.key, label: `${scope.name} (${scope.key})` })),
   ];
   async function bind(projectId: string, scope: string) {
-    pendingId.set(projectId);
+    if (pending()) return;
+    pending.set(true);
+    props.onFailure(null);
     try {
       await props.rpc("issueTrackers.bindProject", {
         projectId,
         binding: scope === UNBOUND ? null : { tracker: props.tracker().tracker, scope },
       });
       props.onChanged();
+    } catch (error) {
+      props.onFailure(error instanceof Error ? error.message : "The request failed.");
     } finally {
-      pendingId.set(null);
+      pending.set(false);
     }
   }
   return (
@@ -249,7 +253,7 @@ function ProjectBindings(props: {
                       <SettingsSelect
                         label={`${props.tracker().displayName} ${props.tracker().scopeNoun} for ${project().name}`}
                         value={value()}
-                        disabled={pendingId() === project().id}
+                        disabled={pending()}
                         options={options()}
                         onChange={(next) => { void bind(project().id, next); }}
                       />

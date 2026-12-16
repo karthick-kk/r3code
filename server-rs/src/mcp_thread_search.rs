@@ -330,7 +330,12 @@ fn search_impl(
             json!({"currentThreadId":caller_thread,"matches":[]})
         });
     }
-    let mut stmt = db.prepare("SELECT t.thread_id,t.project_id,t.title,t.payload_json,p.title,t.updated_at FROM orchestration_v2_projection_threads t JOIN projection_projects p ON p.project_id=t.project_id WHERE t.deleted_at IS NULL AND t.archived_at IS NULL AND p.deleted_at IS NULL AND (?1 IS NULL OR t.project_id=?1) AND json_extract(t.payload_json,'$.lineage.relationshipToParent') IS NOT 'subagent' AND json_extract(t.payload_json,'$.lineage.sideChat') IS NOT 1").map_err(|e|e.to_string())?;
+    let excluded_threads = crate::migration_069_073::excluded_thread_sql("t");
+    let mut stmt = db.prepare(&format!(
+        "SELECT t.thread_id,t.project_id,t.title,t.payload_json,p.title,t.updated_at
+         FROM orchestration_v2_projection_threads t JOIN projection_projects p ON p.project_id=t.project_id
+         WHERE p.deleted_at IS NULL AND (?1 IS NULL OR t.project_id=?1) AND NOT ({excluded_threads})"
+    )).map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map(params![project], |r| {
             let p: String = r.get(3)?;
@@ -401,17 +406,9 @@ fn search_impl(
     if words.iter().any(|w| {
         w.chars().count() >= 3 || (w.chars().count() == 2 && w.chars().any(searchable_cjk))
     }) {
-        let has_search_text: bool = db.prepare("SELECT 1 FROM pragma_table_info('orchestration_v2_projection_messages') WHERE name='search_text'").and_then(|mut s|s.exists([])).map_err(|e|e.to_string())?;
-        let text = if has_search_text {
-            "COALESCE(search_text,json_extract(payload_json,'$.text'))"
-        } else {
-            "json_extract(payload_json,'$.text')"
-        };
-        let indexed: bool = words
-            .iter()
-            .filter(|w| w.chars().count() >= 3)
-            .all(|w| w.chars().count() >= 3)
-            && words.iter().any(|w| w.chars().count() >= 3)
+        // FTS narrows candidates using search_text. Render snippets from the original
+        // once, including for scan-only databases: a decoded label can itself look like a link.
+        let indexed = words.iter().any(|w| w.chars().count() >= 3)
             && db
                 .prepare("SELECT 1 FROM sqlite_master WHERE name='orchestration_v2_message_search'")
                 .and_then(|mut s| s.exists([]))
@@ -435,11 +432,21 @@ fn search_impl(
             .map(|w| format!("\"{}\"", w.replace('"', "\"\"")))
             .collect::<Vec<_>>()
             .join(" ");
-        let sql = if indexed {
-            format!("SELECT m.thread_id,m.role,{},m.created_at,m.message_id FROM orchestration_v2_message_search f JOIN orchestration_v2_projection_messages m ON m.rowid=f.rowid WHERE orchestration_v2_message_search MATCH ?1 AND f.rowid >= coalesce((SELECT rowid FROM orchestration_v2_message_search WHERE orchestration_v2_message_search MATCH ?1 ORDER BY rowid DESC LIMIT 1 OFFSET 9999),0) AND m.streaming=0 AND (m.role='assistant' OR (m.role='user' AND COALESCE(json_extract(m.payload_json,'$.createdBy'),'user')='user')) AND m.message_id NOT LIKE 'async-answer:%' ORDER BY f.rowid DESC", text.replace("search_text", "m.search_text").replace("payload_json", "m.payload_json"))
+        let candidates = if indexed {
+            "orchestration_v2_message_search f JOIN orchestration_v2_projection_messages m ON m.rowid=f.rowid
+             WHERE orchestration_v2_message_search MATCH ?1 AND f.rowid >= coalesce((
+               SELECT rowid FROM orchestration_v2_message_search WHERE orchestration_v2_message_search MATCH ?1
+               ORDER BY rowid DESC LIMIT 1 OFFSET 9999),0)"
         } else {
-            format!("SELECT thread_id,role,{text},created_at,message_id FROM orchestration_v2_projection_messages WHERE rowid > (SELECT coalesce(max(rowid),0)-20000 FROM orchestration_v2_projection_messages) AND streaming=0 AND (role='assistant' OR (role='user' AND COALESCE(json_extract(payload_json,'$.createdBy'),'user')='user')) AND message_id NOT LIKE 'async-answer:%' ORDER BY rowid DESC")
+            "orchestration_v2_projection_messages m WHERE m.rowid > (
+               SELECT coalesce(max(rowid),0)-20000 FROM orchestration_v2_projection_messages)"
         };
+        let sql = format!(
+            "SELECT m.thread_id,m.role,json_extract(m.payload_json,'$.text'),m.created_at,m.message_id
+             FROM {candidates} AND m.streaming=0 AND json_valid(m.payload_json)
+               AND (m.role='assistant' OR (m.role='user' AND COALESCE(json_extract(m.payload_json,'$.createdBy'),'user')='user'))
+               AND m.message_id NOT LIKE 'async-answer:%' ORDER BY m.rowid DESC"
+        );
         let mut stmt = db.prepare(&sql).map_err(|e| e.to_string())?;
         let mut results = if indexed {
             stmt.query(params![match_query])
@@ -447,7 +454,6 @@ fn search_impl(
             stmt.query([])
         }
         .map_err(|e| e.to_string())?;
-        let markdown = regex::Regex::new(r"!?\[([^\]\n]*)\]\([^\)\s]*\)").unwrap();
         let mut candidates = 0;
         while let Some(r) = results.next().map_err(|e| e.to_string())? {
             let id: String = r.get(0).map_err(|e| e.to_string())?;
@@ -463,14 +469,15 @@ fn search_impl(
                 .map(str::trim_start)
                 .unwrap_or(&raw);
             if placeholder == "[User attached one or more files without additional text. Respond using the conversation context and the attached files.]" { continue; }
-            if !words.iter().all(|w| fold(&raw).contains(w)) {
+            let text = crate::message_search_text::plain_search_text(&raw);
+            let folded = fold(&text);
+            if !words.iter().all(|w| folded.contains(w)) {
                 continue;
             }
             candidates += 1;
             if candidates > 2000 {
                 break;
             }
-            let text = markdown.replace_all(&raw, "$1").into_owned();
             let Some((quality, offset)) = message_match(&text, &words) else {
                 continue;
             };
@@ -558,6 +565,25 @@ mod tests {
         assert_eq!(hits[0]["threadId"], "a");
         assert_eq!(hits[1]["threadId"], "b");
         assert_eq!(hits[1]["source"], "user");
+    }
+    #[test]
+    fn scan_search_decodes_escaped_labels_and_omits_hidden_families() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE projection_projects(project_id TEXT,title TEXT,deleted_at TEXT);
+            CREATE TABLE orchestration_v2_projection_threads(thread_id TEXT,project_id TEXT,title TEXT,payload_json TEXT,updated_at TEXT,deleted_at TEXT,archived_at TEXT);
+            CREATE TABLE orchestration_v2_projection_messages(message_id TEXT,thread_id TEXT,role TEXT,streaming INTEGER,payload_json TEXT,created_at TEXT);
+            INSERT INTO projection_projects VALUES('p','Project',NULL);").unwrap();
+        for (id, payload) in [("listed", json!({})), ("delegate", json!({"delegatedFrom":{}})),
+            ("moved", json!({"handoff":{"state":"departed"}})), ("workflow", json!({"lineage":{"workflowStep":true}}))] {
+            db.execute("INSERT INTO orchestration_v2_projection_threads VALUES(?1,'p','Other',?2,'2026',NULL,NULL)",
+                params![id, payload.to_string()]).unwrap();
+            db.execute("INSERT INTO orchestration_v2_projection_messages VALUES(?1,?1,'user',0,?2,'2026')",
+                params![id, json!({"text":r"See [posts.\$id.ts](file://project)"}).to_string()]).unwrap();
+        }
+        let result = search_messages(&db, &json!({"query":"posts.$id"})).unwrap();
+        assert_eq!(result["matches"].as_array().unwrap().len(), 1);
+        assert_eq!(result["matches"][0]["threadId"], "listed");
+        assert_eq!(result["matches"][0]["snippet"], "See posts.$id.ts");
     }
     #[test]
     fn matches_pull_requests_and_grades_visible_message_text() {

@@ -32,8 +32,9 @@ import { DeviceSetupHost } from "../device/DeviceSetup";
 import { needsSetup } from "../device/deviceLogic";
 import { launcherRows, rowForKey, stepHighlight, type LauncherId, type LauncherRow } from "./launcherLogic";
 import { listedProfiles, parseUserProfiles, resolveProfiles } from "../../pages/settings/browserProfilesLogic";
-import { registerCommand } from "../../commands/registry";
-import { FileSurface, IssueSurface, PreviewSurface, PullRequestSurface, PullRequestsSurface, SideChatSurface, TerminalSurface, sideChatsOf } from "./surfaces";
+import { currentSubagents, SubagentsPanel } from "./SubagentsPanel";
+import type { SubagentsActivity } from "./subagentsLogic";
+import { FileSurface, IssueSurface, PreviewSurface, PullRequestSurface, PullRequestsSurface, SideChatSurface, TerminalSurface } from "./surfaces";
 import { DiffPanel } from "../diff/DiffPanel";
 import { FilePreview } from "../files/FilePreview";
 import { FileEntryIcon } from "../files/FileEntryIcon";
@@ -73,7 +74,7 @@ export { SURFACE_UNAVAILABLE_HINTS } from "./launcherLogic";
 
 const SURFACE_ICONS: Record<Surface["kind"], string> = {
   diff: "file-diff", files: "files", file: "file", terminal: "square-terminal", "pull-request": "git-pull-request-arrow", "pull-requests": "git-pull-request-arrow",
-  issue: "circle-dot", "side-chat": "messages-square", preview: "globe", device: "smartphone",
+  issue: "circle-dot", subagents: "bot", "side-chat": "messages-square", preview: "globe", device: "smartphone",
 };
 
 function Tip(props: { text: string }) {
@@ -129,7 +130,10 @@ export function openDeviceFromLauncher() {
   else openDevicePlaceholderAction();
 }
 
-function launchers(copy: "launcher" | "menu" = "launcher"): Launcher[] {
+type SubagentsOffer = () => boolean | null;
+
+function launchers(copy: "launcher" | "menu", subagents: SubagentsOffer): Launcher[] {
+  const ownerKey = currentPanelKey();
   const available = surfaceAvailability();
   const links = openThread()?.relations?.pullRequests ?? [];
   const latest = links[0];
@@ -143,25 +147,29 @@ function launchers(copy: "launcher" | "menu" = "launcher"): Launcher[] {
     "pull-request": () => { if (latest) openPullRequestSurface({ projectId, ...(latest.host ? { host: latest.host } : {}), repository: latest.repository, number: latest.number, url: latest.url }); },
     "pull-requests": openPullRequestsAction,
     device: openDeviceFromLauncher,
+    subagents: () => {
+      // The menu closes before dispatch, which can retire the launcher's model. Recheck the live owner and rows.
+      if (ownerKey && ownerKey === currentPanelKey() && panelStateFor(ownerKey).open && currentSubagents(ownerKey)?.rows.length) openSurfaceAction("subagents");
+    },
     "side-chat": () => { void startPanelSideChat(); },
   };
-  // RightPanelTabs.tsx's order: Browser, Terminal, Files, Diff, Pull request, Linked pull requests, Device, Side chat.
   return launcherRows({
     browser: available.rightPanel, terminal: available.terminal, files: available.files, diff: available.diff, pullRequest: latest !== undefined, pullRequests: links.length > 0,
-    device: currentPanelKey() !== null, sideChatOffered: side.offered, sideChatReason: side.reason,
+    device: ownerKey !== null, subagents: subagents(), sideChatOffered: side.offered, sideChatReason: side.reason,
   }, copy).map((row) => ({ ...row, open: opens[row.id] }));
 }
 
 /** The "Open a surface" launcher shown while the panel has no tabs (RightPanelEmptyState). */
-export function SurfaceLauncher() {
+export function SurfaceLauncher(props: { subagents: SubagentsOffer }) {
   const highlight = signal(-1);
   const focused = signal(false);
-  const rows = () => launchers("launcher");
+  const rows = computed(() => launchers("launcher", props.subagents));
   const open = () => rows().filter((row) => row.available);
   const highlighted = () => (open().length === 0 ? -1 : Math.min(highlight(), open().length - 1));
   // The reference listens for a letter on the window while nothing is being typed into: the keymap's `notEditing` is that test.
   // Only the letters of available rows are bound, so every other key still reaches type-to-focus.
   effect(() => {
+    if (addSurfaceMenuOpen()) return;
     const unbind = open().map((row) => keymap.bind(row.shortcut.toLowerCase(), (event) => {
       if (appOverlayOpen()) return;
       rowForKey(rows(), event.keystroke)?.open();
@@ -170,7 +178,7 @@ export function SurfaceLauncher() {
   });
   // Arrows move the highlight and Enter opens it, while the launcher holds the keyboard focus.
   effect(() => {
-    if (!focused()) return;
+    if (!focused() || addSurfaceMenuOpen()) return;
     const step = (key: "down" | "right" | "up" | "left") => () => { if (!appOverlayOpen()) highlight.set(stepHighlight(open().length, highlighted(), key)); };
     const unbind = [
       keymap.bind("down", step("down"), { when: "notEditing" }), keymap.bind("right", step("right"), { when: "notEditing" }),
@@ -267,6 +275,7 @@ function registerPanelFocusArea() {
 }
 
 function PanelTab(props: {
+  activity: SubagentsActivity;
   surface: Surface;
   active: boolean;
   onActivate: () => void;
@@ -293,6 +302,7 @@ function PanelTab(props: {
       ref={(node: { focus(): void } | null) => { if (node) tabFocusTargets.set(props.surface.id, node); else tabFocusTargets.delete(props.surface.id); }}
       onFocus={() => noteFocusArea("rightPanel")}
       accessibilityLabel={title()}
+      accessibilityValue={props.activity ? { text: props.activity } : undefined}
       accessibilityState={{ selected: props.active }}
       pan={{ x: offset }}
       style={{ transform: [{ translateX: offset }] }}
@@ -315,8 +325,9 @@ function PanelTab(props: {
         role="button"
         accessibilityLabel={`Close ${title()}`}
         onPress={props.onClose}
-        class="size-4 shrink-0 items-center justify-center rounded-sm hover:bg-muted"
+        class="relative size-4 shrink-0 items-center justify-center rounded-sm hover:bg-muted"
       >
+        {!hovered() && props.activity ? <View accessibilityLabel={`Subagents: ${props.activity}`} class={`absolute -bottom-0.5 -right-0.5 size-1.5 rounded-full ${props.activity === "Running" ? "bg-muted-foreground" : "bg-info"}`} /> : null}
         {hovered() ? <HIcon name="x" size={12} /> : props.surface.kind === "file" ? <FileEntryIcon path={props.surface.relativePath ?? ""} kind="file" size={12} /> : props.surface.kind === "preview" && (props.surface.previewUrl ?? "") !== "" ? <FaviconIcon url={props.surface.previewUrl ?? ""} size={12} /> : <HIcon name={SURFACE_ICONS[props.surface.kind]} size={12} />}
       </View>
       {props.surface.kind === "preview" && tabAudioState(props.surface.id) !== "none" ? (
@@ -335,7 +346,7 @@ function PanelTab(props: {
       ) : (
         // PanelTabCloseButton takes no tooltip here; the title button carries the tab's title tooltip. An inactive tab
         // turns `hover:text-foreground`.
-        <View role="button" accessibilityLabel={`Select ${title()}`} tooltip={<Tip text={title()} />} class="min-w-0 shrink flex-row items-center overflow-hidden">
+        <View role="button" accessibilityLabel={`Select ${title()}`} tooltip={<Tip text={props.activity ? `${title()}: ${props.activity}` : title()} />} class="min-w-0 shrink flex-row items-center overflow-hidden">
           <Text class={`min-w-0 shrink truncate text-xs ${props.active || hovered() ? "text-foreground" : "text-muted-foreground"}`}>{title()}</Text>
         </View>
       )}
@@ -373,14 +384,14 @@ function surfaceRow(item: Launcher, trailing?: ReturnType<typeof HIcon>) {
   );
 }
 
-function AddSurfaceMenu() {
+function AddSurfaceMenu(props: { subagents: SubagentsOffer }) {
   useOverlayOpen(() => addSurfaceMenuOpen(), "add surface menu");
   // handleAddSurfaceMenuKeyDown (RightPanelTabs.tsx): while the menu is open a row's letter opens it. The reference's popup
   // holds the focus; an nsh popup leaves it where it was (the composer, or a terminal the "+" press took it back from), so
   // the letters are bound for every target ("always") only while the menu is open, or they typed into that field.
   effect(() => {
     if (!addSurfaceMenuOpen()) return;
-    const rows = untracked(() => launchers("menu"));
+    const rows = launchers("menu", props.subagents);
     const unbind = rows.filter((row) => row.available).map((row) => keymap.bind(row.shortcut.toLowerCase(), (event) => {
       const found = rowForKey(rows, event.keystroke);
       if (!found) return;
@@ -398,7 +409,7 @@ function AddSurfaceMenu() {
       popupClass={`${MENU_POPUP_CLASS} w-[189px]`}
       trigger={<View role="button" accessibilityLabel="Add panel surface" tooltip={<Tip text="Add panel surface" />} desktop={{ windowDrag: false }} class="size-6 shrink-0 items-center justify-center rounded-lg hover:bg-accent active:scale-[0.97] transition-transform duration-150 ease-in-out"><HIcon name="plus" size={14} /></View>}
     >
-      {launchers("menu").map((item) => {
+      {launchers("menu", props.subagents).map((item) => {
         if (item.label !== "Browser" || !item.available) return surfaceRow(item);
         // The Browser row opens a submenu of browser profiles (RightPanelTabs.tsx MenuSub); every profile opens a tab.
         const profiles = listedProfiles(parseUserProfiles(settingValue("browserProfiles")));
@@ -456,6 +467,14 @@ export function RightPanel(props: { rowWidth?: () => number | undefined; windowW
   const key = () => settledKey();
   const state = (): PanelState => panelStateFor(key());
   const workspace = () => currentWorkspace();
+  // Only the settled, visible owner's shell and projection may drive its launcher, status dot and rows.
+  const subagentsOwner = computed(() => {
+    const { open, surfaces } = state();
+    if (!open || key() !== currentPanelKey()) return null;
+    return surfaces.length === 0 || addSurfaceMenuOpen() || surfaces.some((tab) => tab.kind === "subagents") ? key() : null;
+  });
+  const subagents = computed(() => { const owner = subagentsOwner(); return owner ? currentSubagents(owner) : null; });
+  const subagentsOffered = computed(() => { const model = subagents(); return model ? model.rows.length > 0 : null; });
   const projectName = () => allProjects().find((project) => project.id === openThread()?.projectId)?.name ?? null;
   // Until the row has been measured, assume the sidebar takes its share of the window.
   const rowWidth = () => props.rowWidth?.() ?? (props.windowWidth ? undefined : viewportWidth() - sidebarWidth());
@@ -708,6 +727,7 @@ export function RightPanel(props: { rowWidth?: () => number | undefined; windowW
   }
 
   const content = (surface: Surface) => {
+    if (surface.kind === "subagents") return <SubagentsPanel panelKey={key()!} model={subagents} />;
     const space = workspace();
     if (!space || !space.cwd) return <Text class="px-4 py-6 text-sm text-muted-foreground">This thread does not have a project folder.</Text>;
     if (surface.kind === "terminal") return <TerminalSurface surface={surface} threadId={space.threadId} cwd={space.cwd} />;
@@ -745,6 +765,7 @@ export function RightPanel(props: { rowWidth?: () => number | undefined; windowW
             {(surface) => (
               <PanelTab
                 surface={surface()}
+                activity={surface().kind === "subagents" ? subagents()?.activity ?? null : null}
                 active={surface().id === state().activeId}
                 onActivate={() => edit((current) => activateSurface(current, surface().id))}
                 onClose={() => closeAndRelease((current) => closeSurface(current, surface().id), surface())}
@@ -758,7 +779,7 @@ export function RightPanel(props: { rowWidth?: () => number | undefined; windowW
               />
             )}
           </Each>
-          <AddSurfaceMenu />
+          <AddSurfaceMenu subagents={subagentsOffered} />
         </FadeScroll>
         {hasOverflow() ? (
           <View class="shrink-0 flex-row items-center gap-0.5" role="group" accessibilityLabel="Scroll panel tabs" desktop={{ windowDrag: false }}>
@@ -772,13 +793,14 @@ export function RightPanel(props: { rowWidth?: () => number | undefined; windowW
           <PanelLayoutControls show={inSheet ? "all" : "rest"} />
         </View>
       </View>
-      {state().surfaces.length === 0 ? <SurfaceLauncher /> : null}
+      {state().surfaces.length === 0 ? <SurfaceLauncher subagents={subagentsOffered} /> : null}
       <Each of={regularSurfaces()} key={(surface) => surface.id}>
         {(surface) => {
           // The surface's content mounts again only when what it shows changes (its fields, the thread's folder), not on
           // every update of the panel state or the workspace object: each update remounted a side chat's composer while it
           // held the keyboard (twice per send), which left its key table behind and passed the focus to the main composer.
           const shown = computed(() => {
+            if (surface().kind === "subagents") return JSON.stringify([surface().kind, key()]);
             const space = surface().kind === "side-chat" ? null : workspace();
             // A device tab's name is edited in place: a rename must not remount the panel and drop its video.
             const { title: _title, ...stable } = surface();

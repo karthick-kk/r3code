@@ -1,5 +1,6 @@
 // Issue tracking core types, parsers, presentation, selection, and URL resolution (#19259, #19274, #37760, #38854, #39809).
 import { pullRequestLabelColor } from "../pullRequest/pullRequestPresentation";
+import { parseReactions as parseReviewReactions, type ReviewReaction } from "../pullRequest/pullRequestReview.logic";
 
 export type IssueStateCategory = "open" | "closed";
 export type IssueListState = "all" | "open" | "closed";
@@ -10,7 +11,7 @@ export type IssueEventKind = "closed" | "reopened" | "labeled" | "unlabeled" | "
 export interface IssueActor { login: string; name: string | null; avatarUrl: string | null; isBot?: boolean | null }
 export interface IssueLabel { name: string; color: string | null; description?: string | null }
 export interface IssueState { category: IssueStateCategory; name: string; closeReason?: string | null }
-export interface IssueReaction { content: string; count: number; viewerReacted: boolean }
+export type IssueReaction = ReviewReaction;
 
 export interface IssueRef {
   projectId: string;
@@ -239,12 +240,7 @@ function parseState(raw: unknown): IssueState {
 }
 
 function parseReactions(raw: unknown): IssueReaction[] | undefined {
-  if (!Array.isArray(raw)) return undefined;
-  return raw.flatMap((entry): IssueReaction[] => {
-    const o = dict(entry);
-    if (!o || typeof o.content !== "string") return [];
-    return [{ content: o.content, count: num(o.count), viewerReacted: o.viewerReacted === true }];
-  });
+  return Array.isArray(raw) ? parseReviewReactions(raw) : undefined;
 }
 
 function parseCapabilities(raw: unknown): IssueCapabilities | null {
@@ -533,13 +529,20 @@ export function continueIssuePage(page: HeldIssuePage, next: IssueListResult | {
   };
 }
 
+export interface IssueTrackerGroup {
+  tracker: IssueTrackerSummary;
+  rows: EnvironmentIssueEntry[];
+  errors: { projectTitle: string; message: string; environmentId: string }[];
+  more: string[];
+}
+
 export function groupIssues(
   held: ReadonlyMap<string, HeldIssuePage>,
   query: string,
   projects: readonly { id: string; environmentId?: string; provider?: string | null }[],
   sort: IssueListSort = "updated",
 ) {
-  const byTracker = new Map<string, { tracker: IssueTrackerSummary; rows: EnvironmentIssueEntry[]; errors: Array<{ projectTitle: string; message: string; environmentId: string }>; more: string[] }>();
+  const byTracker = new Map<string, IssueTrackerGroup>();
   const listed = new Set<string>();
   const needle = query.trim().toLowerCase();
   for (const [envId, page] of held) {

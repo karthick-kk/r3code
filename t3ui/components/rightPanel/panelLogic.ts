@@ -3,16 +3,16 @@
 // testable without an engine.
 
 /** The surfaces that have one fixed tab: opening them again activates it. */
-export type SurfaceKind = "diff" | "files" | "pull-requests";
+export type SurfaceKind = "diff" | "files" | "pull-requests" | "subagents";
 
-export type SurfaceTag = "diff" | "files" | "file" | "terminal" | "pull-request" | "pull-requests" | "issue" | "side-chat" | "preview" | "device";
+export type SurfaceTag = SurfaceKind | "file" | "terminal" | "pull-request" | "issue" | "side-chat" | "preview" | "device";
 
 export type TerminalSplit = "horizontal" | "vertical";
 
 /**
  * A tab (RightPanelSurface in rightPanelStore.ts): the Diff, the Files browser, one file opened from it
  * (id `file:<path>`), a terminal group (`terminal:<id>`), a pull request (`pull-request:<repo>#<n>`),
- * the linked pull requests, a side chat (`side-chat:<threadId>`) or a browser (`browser:<n>`).
+ * the linked pull requests, Subagents, a side chat (`side-chat:<threadId>`) or a browser (`browser:<n>`).
  */
 export interface Surface {
   id: string;
@@ -127,6 +127,7 @@ export function surfaceTitle(surface: Surface): string {
   if (surface.kind === "terminal") return panelTerminalLabel(surface.activeTerminalId ?? surface.terminalIds?.[0] ?? "");
   if (surface.kind === "pull-request") return `#${surface.number ?? ""}`;
   if (surface.kind === "pull-requests") return "Pull requests";
+  if (surface.kind === "subagents") return "Subagents";
   if (surface.kind === "issue") return surface.key ?? "Issue";
   if (surface.kind === "side-chat") return "Side chat";
   if (surface.kind === "device") return surface.title ?? surface.target?.name ?? "Device";
@@ -431,7 +432,7 @@ export function readPanelState(value: unknown, maxWidth = 4000): PanelState {
       const entry = item as Record<string, unknown>;
       let surface: Surface | null = null;
       const text = (value: unknown) => (typeof value === "string" && value ? value : undefined);
-      if (entry.kind === "diff" || entry.kind === "files" || entry.kind === "pull-requests") surface = { id: entry.kind, kind: entry.kind };
+      if (entry.kind === "diff" || entry.kind === "files" || entry.kind === "pull-requests" || entry.kind === "subagents") surface = { id: entry.kind, kind: entry.kind };
       else if (entry.kind === "file" && typeof entry.attachment === "object" && entry.attachment !== null && typeof (entry.attachment as Record<string, unknown>).id === "string") {
         const saved = entry.attachment as Record<string, unknown>;
         const name = text(saved.name) ?? "Attachment";

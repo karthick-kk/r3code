@@ -21,18 +21,35 @@ pub fn apply_migration_069_073(tx: &Transaction<'_>, id: i64) -> rusqlite::Resul
     }
 }
 
-/// Search predicates are shared by migrations 069 and 074, and index rebuilds.
-pub(crate) fn indexed_message_condition(row: &str) -> String {
+// Invalid legacy thread JSON need not hide an otherwise searchable message.
+pub(crate) fn excluded_thread_sql(row: &str) -> String {
     format!(
-        r#"{row}.streaming = 0 AND (
-        {row}.role = 'assistant' OR ({row}.role = 'user'
-        AND COALESCE(json_extract({row}.payload_json, '$.createdBy'), 'user') = 'user'))
-      AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_threads AS subagent_threads
-        WHERE subagent_threads.thread_id = {row}.thread_id
-        AND json_extract(subagent_threads.payload_json, '$.lineage.relationshipToParent') = 'subagent')
-      AND CASE WHEN substr(json_extract({row}.payload_json, '$.text'), 1, 11) = 'Ultrathink:' COLLATE NOCASE
-        THEN ltrim(substr(json_extract({row}.payload_json, '$.text'), 12), '{SPACE}')
-        ELSE json_extract({row}.payload_json, '$.text') END COLLATE BINARY <> '{PLACEHOLDER}'"#
+        "{row}.deleted_at IS NOT NULL OR {row}.archived_at IS NOT NULL
+         OR CASE WHEN json_valid({row}.payload_json) THEN
+              json_extract({row}.payload_json, '$.lineage.relationshipToParent') IS 'subagent'
+           OR json_extract({row}.payload_json, '$.lineage.sideChat') IS 1
+           OR json_extract({row}.payload_json, '$.lineage.workflowStep') IS 1
+           OR json_type({row}.payload_json, '$.delegatedFrom') IS 'object'
+           OR json_extract({row}.payload_json, '$.handoff.state') IS 'departed'
+         ELSE 0 END"
+    )
+}
+
+/// Used by search triggers, historical backfills and post-VACUUM rebuilds.
+pub(crate) fn indexed_message_condition(row: &str) -> String {
+    let excluded = excluded_thread_sql("excluded_threads");
+    format!(
+        "{row}.streaming = 0 AND json_valid({row}.payload_json)
+         AND ({row}.role = 'assistant' OR ({row}.role = 'user'
+           AND COALESCE(json_extract({row}.payload_json, '$.createdBy'), 'user') = 'user'))
+         AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_threads AS excluded_threads
+           WHERE excluded_threads.thread_id = {row}.thread_id AND ({excluded}))
+         AND CASE
+           WHEN NOT json_valid({row}.payload_json) THEN NULL
+           WHEN substr(json_extract({row}.payload_json, '$.text'), 1, 11) = 'Ultrathink:' COLLATE NOCASE
+             THEN ltrim(substr(json_extract({row}.payload_json, '$.text'), 12), '{SPACE}')
+           ELSE json_extract({row}.payload_json, '$.text')
+         END COLLATE BINARY <> '{PLACEHOLDER}'"
     )
 }
 
@@ -48,14 +65,51 @@ pub(crate) fn text(row: &str, search_text: bool) -> String {
     }
 }
 
-/// The original helper selects its expression based on whether migration 081
-/// has added search_text, so migration 074 and future rebuilds can reuse it.
-pub(crate) fn create_message_search_triggers(tx: &Transaction<'_>) -> rusqlite::Result<()> {
-    let search_text: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('orchestration_v2_projection_messages') WHERE name='search_text')", [], |row| row.get(0))?;
+fn has_message_search(tx: &Transaction<'_>) -> rusqlite::Result<bool> {
+    tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='orchestration_v2_message_search')",
+        [],
+        |row| row.get(0),
+    )
+}
+
+// Migrations 69 and 74 precede the search_text column introduced at 81.
+fn has_search_text(tx: &Transaction<'_>) -> rusqlite::Result<bool> {
+    tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('orchestration_v2_projection_messages')
+         WHERE name='search_text')",
+        [],
+        |row| row.get(0),
+    )
+}
+
+pub(crate) fn recreate_message_search_triggers(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    if has_message_search(tx)? {
+        create_message_search_triggers(tx)?;
+    }
+    Ok(())
+}
+
+fn create_message_search_triggers(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    let search_text = has_search_text(tx)?;
     let new_text = text("new", search_text);
     let old_text = text("old", search_text);
     let condition = indexed_message_condition("new");
+    let message_text = text("messages", search_text);
+    let message_condition = indexed_message_condition("messages");
+    let old_excluded = excluded_thread_sql("old");
+    let new_excluded = excluded_thread_sql("new");
+    let remove_thread = "DELETE FROM orchestration_v2_message_search WHERE rowid IN (
+        SELECT messages.rowid FROM orchestration_v2_projection_messages AS messages
+        WHERE messages.thread_id = new.thread_id AND messages.streaming = 0
+    );";
     tx.execute_batch(&format!(r#"
+      DROP TRIGGER IF EXISTS orchestration_v2_message_search_insert;
+      DROP TRIGGER IF EXISTS orchestration_v2_message_search_update;
+      DROP TRIGGER IF EXISTS orchestration_v2_message_search_delete;
+      DROP TRIGGER IF EXISTS orchestration_v2_message_search_thread_exclude;
+      DROP TRIGGER IF EXISTS orchestration_v2_message_search_thread_include;
+
       CREATE TRIGGER orchestration_v2_message_search_insert
       AFTER INSERT ON orchestration_v2_projection_messages WHEN {condition}
       BEGIN INSERT INTO orchestration_v2_message_search (rowid, text)
@@ -64,6 +118,7 @@ pub(crate) fn create_message_search_triggers(tx: &Transaction<'_>) -> rusqlite::
       AFTER UPDATE ON orchestration_v2_projection_messages
       WHEN (old.streaming = 0 OR new.streaming = 0)
         AND (old.streaming IS NOT new.streaming OR old.role IS NOT new.role
+          OR NOT (json_valid(old.payload_json) AND json_valid(new.payload_json))
           OR {old_text} IS NOT {new_text}
           OR json_extract(old.payload_json, '$.createdBy') IS NOT json_extract(new.payload_json, '$.createdBy'))
       BEGIN DELETE FROM orchestration_v2_message_search WHERE rowid = old.rowid AND old.streaming = 0;
@@ -73,7 +128,62 @@ pub(crate) fn create_message_search_triggers(tx: &Transaction<'_>) -> rusqlite::
       CREATE TRIGGER orchestration_v2_message_search_delete
       AFTER DELETE ON orchestration_v2_projection_messages WHEN old.streaming = 0
       BEGIN DELETE FROM orchestration_v2_message_search WHERE rowid = old.rowid; END;
+
+      CREATE TRIGGER orchestration_v2_message_search_thread_exclude
+      AFTER UPDATE ON orchestration_v2_projection_threads
+      WHEN NOT ({old_excluded}) AND ({new_excluded})
+      BEGIN {remove_thread} END;
+      CREATE TRIGGER orchestration_v2_message_search_thread_include
+      AFTER UPDATE ON orchestration_v2_projection_threads
+      WHEN ({old_excluded}) AND NOT ({new_excluded})
+      BEGIN
+        {remove_thread}
+        INSERT INTO orchestration_v2_message_search (rowid, text)
+        SELECT messages.rowid, {message_text}
+        FROM orchestration_v2_projection_messages AS messages
+        WHERE messages.thread_id = new.thread_id AND {message_condition}
+          AND json_extract(messages.payload_json, '$.text') IS NOT NULL;
+      END;
     "#))
+}
+
+/// Clearing and all refill pages share the caller's transaction. A missing index
+/// means migration 69 selected scan-based search on this SQLite build.
+pub(crate) fn rebuild_message_search(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    if !has_message_search(tx)? {
+        return Ok(());
+    }
+    tx.execute_batch(
+        "INSERT INTO orchestration_v2_message_search (orchestration_v2_message_search)
+         VALUES ('delete-all')",
+    )?;
+    fill_message_search(tx)
+}
+
+fn fill_message_search(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    // Page over the source table, not the FTS rows: most messages in a range
+    // may be ineligible, and VACUUM can have changed all the old rowids.
+    let mut page = tx.prepare(
+        "SELECT max(rowid) FROM (SELECT rowid FROM orchestration_v2_projection_messages
+         WHERE rowid >= ?1 ORDER BY rowid LIMIT 500)",
+    )?;
+    let mut insert = tx.prepare(&format!(
+        "INSERT INTO orchestration_v2_message_search (rowid, text)
+         SELECT messages.rowid, {} FROM orchestration_v2_projection_messages AS messages
+         WHERE messages.rowid BETWEEN ?1 AND ?2 AND {}
+           AND json_extract(messages.payload_json, '$.text') IS NOT NULL",
+        text("messages", has_search_text(tx)?),
+        indexed_message_condition("messages")
+    ))?;
+    let mut start = i64::MIN;
+    while let Some(end) = page.query_row([start], |row| row.get::<_, Option<i64>>(0))? {
+        insert.execute([start, end])?;
+        let Some(next) = end.checked_add(1) else {
+            break;
+        };
+        start = next;
+    }
+    Ok(())
 }
 
 fn create_message_search(tx: &Transaction<'_>) -> rusqlite::Result<()> {
@@ -90,7 +200,7 @@ fn create_message_search(tx: &Transaction<'_>) -> rusqlite::Result<()> {
         Err(error) => return Err(error),
     }
     create_message_search_triggers(tx)?;
-    tx.execute_batch(&format!("INSERT INTO orchestration_v2_message_search (rowid, text) SELECT messages.rowid, {} FROM orchestration_v2_projection_messages AS messages WHERE {} AND json_extract(messages.payload_json, '$.text') IS NOT NULL",text("messages", false),indexed_message_condition("messages")))
+    fill_message_search(tx)
 }
 
 #[cfg(test)]

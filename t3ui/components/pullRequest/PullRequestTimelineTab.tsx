@@ -24,9 +24,9 @@ import type { PullRequestDetailData } from "./pullRequestDetail.logic";
 import type { PullRequestDetailModel } from "./pullRequestDetailModel";
 import { formatCount, relativeTime, toneColor } from "./pullRequestPresentation";
 import { diffAdditionClass, diffDeletionClass } from "../diff/diffColorScheme";
-import { canEditPullRequestComment, canResolvePullRequestThread, type ReviewThread } from "./pullRequestReview.logic";
+import { canEditPullRequestComment, canResolvePullRequestThread } from "./pullRequestReview.logic";
 import {
-  buildPullRequestTimelineEvents, friendlyReviewState, groupTimelineConversations, timelineRowKey, uniqueConversationActors, type TimelineEvent, type TimelineRow,
+  buildPullRequestTimelineEvents, friendlyReviewState, groupTimelineConversations, timelineRowKey, uniqueConversationActors, type TimelineEvent, type TimelineRow, type TimelineThread,
 } from "./pullRequestTimeline.logic";
 
 const scheme = () => (colorScheme() === "light" ? "light" as const : "dark" as const);
@@ -92,7 +92,7 @@ function AddToChatButton(props: { event: TimelineEvent; surface: Surface }) {
   );
 }
 
-function ConversationCard(props: { event: TimelineEvent; surface: Surface; showPath?: boolean; reply?: boolean; resolveThread?: ReviewThread }) {
+function ConversationCard(props: { event: TimelineEvent; surface: Surface; showPath?: boolean; reply?: boolean; resolveThread?: TimelineThread }) {
   const event = props.event;
   const surface = props.surface;
   const editing = signal(false);
@@ -107,7 +107,7 @@ function ConversationCard(props: { event: TimelineEvent; surface: Surface; showP
     <View class="flex-col py-2" accessibilityLabel={`Comment by ${event.actor?.login ?? "ghost"}`} {...hover.bind}>
       <View class="flex-row flex-wrap items-center gap-2 px-2">
         <View class="min-w-0 flex-1 flex-col">
-          <View role="heading" class="flex-row flex-wrap items-center gap-x-1.5 gap-y-1">
+          <View role="header" accessibilityLevel={2} class="flex-row flex-wrap items-center gap-x-1.5 gap-y-1">
             <ActorName actor={event.actor} />
             <Text class="text-xs text-muted-foreground">{event.title}</Text>
             {event.reviewState ? <Text class="text-2xs font-medium text-muted-foreground">{friendlyReviewState(event.reviewState)}</Text> : null}
@@ -296,7 +296,7 @@ function ReviewVerdictEvent(props: { event: TimelineEvent; outcome: ReviewOutcom
       <ActorMarker actors={event.actor ? [event.actor] : []} at="top-6" fallback={OUTCOME_ICON[props.outcome].icon} fallbackTint={tone()} />
       <View class="min-w-0 flex-row flex-wrap items-center gap-2 py-1.5">
         <View class="min-w-0 flex-1 flex-col">
-          <View role="heading" class="flex-row flex-wrap items-center gap-x-1.5 gap-y-1">
+          <View role="header" accessibilityLevel={2} class="flex-row flex-wrap items-center gap-x-1.5 gap-y-1">
             <ActorName actor={event.actor} />
             <Text
               class="text-xs font-medium lowercase"

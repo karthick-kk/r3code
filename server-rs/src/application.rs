@@ -1,12 +1,13 @@
 //! Concrete RPC application with scope checks and project command dispatch.
 use crate::{
+    attachment_http::UploadRoute,
     auth::{AuthError, Principal},
     auth_http::{self, AuthHttpState},
     authorization,
     event_bus::EventBus,
     http_server::{BoxFuture, RpcApplication, RpcFailure},
     rpc::Request,
-    thread_commands::{create_thread_with_options, CreateThread},
+    thread_commands::{create_thread_with_group, groups::ThreadGroup, CreateThread},
     transport::HttpRejection,
 };
 use axum::{
@@ -52,6 +53,7 @@ pub struct Application {
     ready_at: String,
     migration_lifecycle: tokio::sync::watch::Receiver<Option<Value>>,
     attachments_dir: std::path::PathBuf,
+    upload_route: UploadRoute,
     secrets_dir: std::path::PathBuf,
     trace_path: std::path::PathBuf,
     named_projects_root: std::path::PathBuf,
@@ -103,6 +105,7 @@ impl Application {
             "threadPinning",
             "threadPinReorder",
             "threadActiveReorder",
+            "threadGroups",
             "threadAutoSettleOptOut",
             "commandOutputStreaming",
             "threadVisitedTracking",
@@ -160,7 +163,7 @@ impl Application {
         }
         capabilities.insert(
             "fileAttachments".to_owned(),
-            json!({"maxUploadBytes": 50 * 1024 * 1024}),
+            UploadRoute::Restricted.capability(),
         );
         let mut descriptor = json!({
             "environmentId": environment_id,
@@ -184,9 +187,7 @@ impl Application {
             })
             .flatten()
         {
-            let build_head = crate::migration_history::MANIFEST
-                .last()
-                .map_or(0, |(id, _)| *id);
+            let build_head = crate::migration_history::LATEST_MIGRATION_ID;
             descriptor["databaseMigration"] = json!(head.max(build_head));
         }
         let _ = auth.environment_descriptor.set(descriptor.clone());
@@ -268,6 +269,7 @@ impl Application {
                 env!("CARGO_PKG_VERSION"),
             )),
             attachments_dir: paths.attachments_dir,
+            upload_route: UploadRoute::Restricted,
             secrets_dir: paths.secrets_dir,
             trace_path: paths.server_trace_path,
             named_projects_root: paths.base_dir.join("projects"),
@@ -349,6 +351,7 @@ impl Application {
         if let Some(bus) = &self.event_bus {
             self.storage_cleanup
                 .set_worktree_context(bus.clone(), self.terminals.clone());
+            bus.set_setup_context(self.terminals.clone(), self.settings.clone());
         }
         self.device_status = Arc::new(crate::device_status::DeviceStatus::new(
             paths.base_dir.clone(),
@@ -469,6 +472,9 @@ impl Application {
     #[cfg(test)]
     pub(crate) fn with_settings_for_test(mut self, settings: Arc<crate::settings::Settings>) -> Self {
         self.settings = settings;
+        if let Some(bus) = &self.event_bus {
+            bus.set_setup_context(self.terminals.clone(), self.settings.clone());
+        }
         self
     }
     #[cfg(test)]
@@ -632,6 +638,19 @@ fn identity_marker(mut snapshot: Value, roots: &[String]) -> Option<Value> {
 }
 impl RpcApplication for Application {
     type Session = Principal;
+    fn with_upload_route(mut self: Arc<Self>, route: UploadRoute) -> Arc<Self> {
+        if route != self.upload_route {
+            // Keep discovery and concurrent sockets on their own limits. Both
+            // server.getConfig and the config subscription read this local copy.
+            let app = Arc::make_mut(&mut self);
+            app.upload_route = route;
+            let capabilities = &mut app.client_config["environment"]["capabilities"];
+            if capabilities.get("fileAttachments").is_some() {
+                capabilities["fileAttachments"] = route.capability();
+            }
+        }
+        self
+    }
     fn descriptor(&self) -> Value {
         let mut descriptor = self.descriptor.clone();
         let publishing_active =
@@ -1186,6 +1205,7 @@ impl RpcApplication for Application {
         let keybindings = self.keybindings.clone();
         let provider_cache = self.provider_cache.clone();
         let attachments_dir = self.attachments_dir.clone();
+        let file_limit = self.upload_route.max_file_bytes();
         let published_themes = self.themes.clone();
         let secrets_dir = self.secrets_dir.clone();
         let environment_descriptor = self.descriptor.clone();
@@ -1545,6 +1565,10 @@ impl RpcApplication for Application {
                 let input=&request.payload;
                 let required=|key:&str| input[key].as_str().map(str::trim).filter(|s|!s.is_empty()).ok_or_else(||failure("Invalid RPC payload"));
                 let command_id=required("commandId")?;let project_id=required("projectId")?;let title=required("title")?;
+                // Validate before preparing a worktree, even when reusing a thread.
+                let group = input.get("group")
+                    .map(|v| ThreadGroup::decode(v).ok_or_else(|| failure("Invalid RPC payload")))
+                    .transpose()?;
                 if let Some(message)=clones.blocked(project_id){return Err(RpcFailure::Fail(json!({"_tag":"OrchestrationDispatchCommandError","message":message})));}
                 let key=input["threadId"].as_str().filter(|s|!s.trim().is_empty()).map(|s|format!("thread:{s}")).unwrap_or_else(||format!("command:{command_id}"));
                 let gate={let mut gates=launch_app.launch_gates.lock().map_err(|_|failure("Launch unavailable"))?;gates.retain(|_,v|v.strong_count()>0);if let Some(gate)=gates.get(&key).and_then(std::sync::Weak::upgrade){gate}else{let gate=Arc::new(tokio::sync::Mutex::new(()));gates.insert(key,Arc::downgrade(&gate));gate}};
@@ -1554,7 +1578,14 @@ impl RpcApplication for Application {
                 if !matches!(strategy_type,"root"|"existing_worktree"|"worktree") {return Err(failure("Invalid workspace strategy"));}
                 if strategy_type=="worktree" && strategy["baseRef"].as_str().is_none_or(|s|s.trim().is_empty()) {return Err(failure("Invalid workspace strategy"));}
                 if input.get("reuseExistingThread").is_some_and(|v|!v.is_boolean()) {return Err(failure("Invalid RPC payload"));}
-                if let Some(message)=input.get("initialMessage") {if !message.is_object() || !message["text"].is_string() || !message["attachments"].is_array() || message.get("context").is_some_and(|v|crate::composer_context::normalize(v).is_err()) {return Err(failure("Invalid or unsupported initial message"));}}
+                if let Some(message) = input.get("initialMessage") {
+                    if !message["text"].is_string() || message.get("context").is_some_and(|v| crate::composer_context::normalize(v).is_err()) {
+                        return Err(failure("Invalid or unsupported initial message"));
+                    }
+                    // Validate the initial attachments before creating a thread or worktree.
+                    let source = input["creationSource"].as_str().unwrap_or("web");
+                    decode_attachments(&message["attachments"], message_file_limit(file_limit, source, "user"))?;
+                }
                 let bus=bus.as_ref().ok_or_else(||failure("Orchestration is unavailable"))?;
                 let project: Option<String>=bus.with_autocommit(|db|db.query_row("SELECT workspace_root FROM projection_projects WHERE project_id=?1 AND deleted_at IS NULL",[project_id],|r|r.get(0)).optional()).map_err(|_|failure("Database unavailable"))?.map_err(|_|failure("Database unavailable"))?;
                 let project=project.ok_or_else(||failure("Project not found."))?;
@@ -1584,6 +1615,11 @@ impl RpcApplication for Application {
                 }
                 let mut create=request.clone();create.tag="orchestration.dispatchCommand".into();
                 create.payload=if reuse {json!({"type":"thread.metadata.update","commandId":command_id,"threadId":thread_id,"expectedEmpty":true,"branch":branch,"worktreePath":worktree})} else {json!({"type":"thread.create","commandId":command_id,"threadId":thread_id,"projectId":project_id,"title":title,"createdBy":"user","creationSource":input.get("creationSource").cloned().unwrap_or(json!("web")),"modelSelection":input["modelSelection"],"runtimeMode":input["runtimeMode"],"interactionMode":input["interactionMode"],"branch":branch,"worktreePath":worktree})};
+                if !reuse {
+                    if let Some(group) = group {
+                        create.payload["group"] = json!(group);
+                    }
+                }
                 if let Err(error)=launch_app.dispatch(principal.clone(),create).await {
                     if let Some(p)=preparation.as_ref(){crate::thread_launch::cleanup(bus,p);}
                     if let Some(folder)=scratch_folder.as_ref(){let _=std::fs::remove_dir(folder);}
@@ -2276,6 +2312,10 @@ impl RpcApplication for Application {
             if request.tag == "attachments.createUploadUrl" {
                 let payload = &request.payload;
                 let invalid = || failure("Invalid RPC payload");
+                // Compatibility sizes belong to chat metadata, not the signed upload.
+                if payload.get("fullSizeBytes").is_some() {
+                    return Err(invalid());
+                }
                 let kind = match payload.get("type") {
                     None => "image",
                     Some(v) => v.as_str().ok_or_else(invalid)?,
@@ -2297,13 +2337,14 @@ impl RpcApplication for Application {
                     .map_err(|_| failure("Clock unavailable"))?
                     .as_millis() as i64;
                 crate::attachment_store::sweep_if_due(&attachments_dir, now);
-                let (claims, token) = crate::attachment_store::create_upload(
+                let (claims, token) = crate::attachment_store::create_upload_with_limit(
                     &auth.signing_key,
                     kind,
                     name,
                     mime,
                     size,
                     now,
+                    file_limit,
                 )
                 .map_err(|_| invalid())?;
                 return Ok(
@@ -3374,6 +3415,7 @@ impl RpcApplication for Application {
                         | "thread.pin.reorder"
                         | "thread.active.reorder"
                         | "thread.tag.set"
+                        | "thread.group.set"
                         | "thread.auto-settle.set"
                         | "thread.issue.link"
                         | "thread.issue.unlink"
@@ -3403,9 +3445,9 @@ impl RpcApplication for Application {
                     crate::legacy_transcript::ensure_transcript(&bus, thread_id).map_err(|_| failure("Unable to hydrate migrated thread transcript"))?;
                     let message_id = required("messageId").ok_or_else(invalid)?;
                     let text = payload.get("text").and_then(Value::as_str).ok_or_else(invalid)?;
-                    let attachments = payload.get("attachments").and_then(Value::as_array).ok_or_else(invalid)?;
                     let source = required("creationSource").filter(|v| ["web", "mobile", "mcp", "provider", "server"].contains(v)).ok_or_else(invalid)?;
-                    required("createdBy").filter(|v| ["user", "agent", "system"].contains(v)).ok_or_else(invalid)?;
+                    let author = required("createdBy").filter(|v| ["user", "agent", "system"].contains(v)).ok_or_else(invalid)?;
+                    let parsed = decode_attachments(&payload["attachments"], message_file_limit(file_limit, source, author))?;
                     let mode = payload.pointer("/dispatchMode/type").and_then(Value::as_str).ok_or_else(invalid)?;
                     // These features require transport attachment claiming or decider paths not yet implemented.
                     if !matches!(mode, "queue_after_active" | "start_immediately" | "steer_active" | "restart_active" | "defer_start")
@@ -3488,8 +3530,7 @@ impl RpcApplication for Application {
                     } else { None };
                     let mut message_context=payload.get("context").map(crate::composer_context::normalize).transpose().map_err(|_|invalid())?;
                     if let Some(context)=message_context.as_mut().and_then(Value::as_object_mut){context.remove("guest");}
-                    let parsed: Vec<crate::attachment_store::Attachment> = serde_json::from_value(Value::Array(attachments.clone())).map_err(|_| invalid())?;
-                    let (claimed, claimed_paths) = crate::attachment_store::claim(&attachments_dir, thread_id, &parsed).map_err(|e| failure(&e))?;
+                    let (claimed, claimed_paths) = crate::attachment_store::claim_for_send(&attachments_dir, thread_id, &parsed).await.map_err(|e| failure(&e))?;
                     let claimed_values: Vec<Value> = claimed.iter().map(|a| serde_json::to_value(a).expect("attachment serialization")).collect();
                     if let Some(records)=message_context.as_mut().and_then(|context|context["records"].as_array_mut()) {for record in records {if matches!(record["kind"].as_str(),Some("image"|"file")){if let Some(index)=record["attachmentId"].as_str().and_then(|id|parsed.iter().position(|a|a.id==id)){record["attachmentId"]=json!(claimed[index].id);}}}}
 
@@ -3533,7 +3574,7 @@ impl RpcApplication for Application {
                         let matches = stored.and_then(|s| serde_json::from_str::<Value>(&s).ok()).and_then(|v| v.get("attachments").cloned()).is_some_and(|v| v == Value::Array(claimed_values.clone()));
                         Ok((matches, vec![]))
                     }).unwrap_or(true);
-                    if !retained { crate::attachment_store::release(&claimed_paths); }
+                    if retained { claimed_paths.keep(); }
                     dispatch
                 } else if matches!(command_type, "prepared-run.release" | "prepared-run.progress" | "prepared-run.fail" | "prepared-run.retry") {
                     required("runId").ok_or_else(invalid)?;
@@ -3566,10 +3607,10 @@ impl RpcApplication for Application {
                         _ => return Err(invalid()),
                     };
                     let (claimed,paths)=match payload.get("attachments") {
-                        None=>(None,vec![]),
+                        None=>(None,Default::default()),
                         Some(v) if command_type=="queued-run.edit"=>{
-                            let parsed:Vec<crate::attachment_store::Attachment>=serde_json::from_value(v.clone()).map_err(|_|invalid())?;
-                            let (items,paths)=crate::attachment_store::claim(&attachments_dir,thread_id,&parsed).map_err(|e|failure(&e))?;
+                            let parsed = decode_attachments(v, file_limit)?;
+                            let (items,paths) = crate::attachment_store::claim_for_send(&attachments_dir, thread_id, &parsed).await.map_err(|e| failure(&e))?;
                             (Some(json!(items)),paths)
                         },
                         _=>return Err(invalid()),
@@ -3577,7 +3618,7 @@ impl RpcApplication for Application {
                     let op=if let Some(text)=text {crate::queue_ops::QueueOp::Edit{text,attachments:claimed.as_ref(),context,model_selection:model_selection.as_ref()}}else{crate::queue_ops::QueueOp::Cancel};
                     let result=crate::queue_ops::dispatch(&bus,command_id,thread_id,run_id,op,&now).map_err(crate::message_commands::DispatchError::from);
                     let keep=result.as_ref().is_ok_and(|r|r.receipt.status!="rejected") && claimed.as_ref().is_some_and(|claimed|bus.commit(|tx| {let stored:Option<String>=tx.query_row("SELECT m.payload_json FROM orchestration_v2_projection_runs r JOIN orchestration_v2_projection_messages m ON m.message_id=json_extract(r.payload_json,'$.userMessageId') WHERE r.thread_id=?1 AND r.run_id=?2",rusqlite::params![thread_id,run_id],|r|r.get(0)).optional()?; Ok((stored.and_then(|s|serde_json::from_str::<Value>(&s).ok()).is_some_and(|v|v["attachments"]==*claimed),vec![]))}).unwrap_or(true));
-                    if !keep {crate::attachment_store::release(&paths);}
+                    if keep { paths.keep(); }
                     result
                 } else if command_type == "queued-run.reorder" {
                     let run_id=required("runId").ok_or_else(invalid)?;
@@ -3681,7 +3722,7 @@ impl RpcApplication for Application {
                         )
                         .map_err(crate::message_commands::DispatchError::from)
                     }
-                } else if matches!(command_type, "thread.snooze" | "thread.unsnooze" | "thread.pin" | "thread.unpin" | "thread.pin.reorder" | "thread.active.reorder" | "thread.tag.set" | "thread.auto-settle.set") {
+                } else if matches!(command_type, "thread.snooze" | "thread.unsnooze" | "thread.pin" | "thread.unpin" | "thread.pin.reorder" | "thread.active.reorder" | "thread.tag.set" | "thread.group.set" | "thread.auto-settle.set") {
                     let trimmed = |key: &str| payload.get(key).and_then(Value::as_str).map(str::trim).filter(|s|!s.is_empty());
                     let command = match command_type {
                         "thread.snooze" => crate::thread_controls::Control::Snooze { until: trimmed("snoozedUntil").ok_or_else(invalid)? },
@@ -3690,6 +3731,16 @@ impl RpcApplication for Application {
                         "thread.unpin" => crate::thread_controls::Control::Unpin,
                         "thread.pin.reorder" => crate::thread_controls::Control::PinReorder {order_key:trimmed("orderKey").ok_or_else(invalid)?},
                         "thread.active.reorder" => crate::thread_controls::Control::ActiveReorder {order_key:trimmed("orderKey").ok_or_else(invalid)?},
+                        "thread.group.set" => {
+                            let nullable = |value: &Value| {
+                                if value.is_null() { Ok(None) }
+                                else { ThreadGroup::decode(value).map(Some).ok_or_else(invalid) }
+                            };
+                            crate::thread_controls::Control::Group {
+                                group: nullable(payload.get("group").ok_or_else(invalid)?)?,
+                                expected_group: payload.get("expectedGroup").map(nullable).transpose()?,
+                            }
+                        }
                         "thread.auto-settle.set" => crate::thread_controls::Control::AutoSettle {enabled:payload.get("enabled").and_then(Value::as_bool).ok_or_else(invalid)?},
                         _ => { let tag=trimmed("tag").filter(|s|s.encode_utf16().count()<=64 && !s.chars().any(char::is_control)).ok_or_else(invalid)?; let tagged=payload.get("tagged").and_then(Value::as_bool).ok_or_else(invalid)?; crate::thread_controls::Control::Tag{tag,tagged} }
                     };
@@ -3722,7 +3773,7 @@ impl RpcApplication for Application {
                     }
                     let (effective_answers, claimed_by_question_id, claimed_paths) =
                         match payload.get("attachmentsByQuestionId") {
-                            None => (answers.cloned(), None, Vec::new()),
+                            None => (answers.cloned(), None, Default::default()),
                             Some(raw) => {
                                 let (updated_answers, claimed_map, paths) =
                                     prepare_question_attachments(
@@ -3730,7 +3781,8 @@ impl RpcApplication for Application {
                                         thread_id,
                                         answers,
                                         raw,
-                                    )?;
+                                        file_limit,
+                                    ).await?;
                                 (Some(updated_answers), Some(claimed_map), paths)
                             }
                         };
@@ -3764,8 +3816,8 @@ impl RpcApplication for Application {
                                 })
                                 .unwrap_or(true)
                             });
-                        if !retained {
-                            crate::attachment_store::release(&claimed_paths);
+                        if retained {
+                            claimed_paths.keep();
                         }
                     }
                     dispatch
@@ -3821,6 +3873,9 @@ impl RpcApplication for Application {
                 };
                 let branch = nullable("branch")?;
                 let worktree_path = nullable("worktreePath")?;
+                let group = payload.get("group")
+                    .map(|v| ThreadGroup::decode(v).ok_or_else(invalid))
+                    .transpose()?;
                 let mut imported = payload.get("importedNativeThread").cloned();
                 if let Some(imported) = imported.as_mut() {
                     let reference = &imported["ref"];
@@ -3912,7 +3967,7 @@ impl RpcApplication for Application {
                         row.get(0)
                     })
                     .map_err(|_| failure("Database unavailable"))?;
-                let result = create_thread_with_options(
+                let result = create_thread_with_group(
                     &bus,
                     CreateThread {
                         command_id,
@@ -3933,6 +3988,7 @@ impl RpcApplication for Application {
                     &now,
                     imported.as_ref(),
                     payload.get("titleRenamed") == Some(&json!(true)),
+                    group,
                 )
                 .map_err(|_| failure("Failed to dispatch orchestration V2 command"))?;
                 if result.receipt.status == "rejected" {
@@ -5118,29 +5174,55 @@ fn workspace_snapshot_or_catalog(provider: &Value, cwd: &str, catalog_on_demand:
     }])
 }
 
-fn prepare_question_attachments(
+fn message_file_limit(route_limit: u64, source: &str, author: &str) -> u64 {
+    if author == "user" && matches!(source, "web" | "mobile") {
+        route_limit
+    } else {
+        crate::attachment_store::MAX_FILE_BYTES
+    }
+}
+
+fn decode_attachments(
+    raw: &Value,
+    file_limit: u64,
+) -> Result<Vec<crate::attachment_store::Attachment>, RpcFailure> {
+    let invalid = || failure("Unsupported or invalid orchestration command");
+    if raw.as_array().ok_or_else(invalid)?.len() > 100 {
+        return Err(failure(
+            "You can attach up to 100 files per message or question response.",
+        ));
+    }
+    let items: Vec<crate::attachment_store::Attachment> =
+        serde_json::from_value(raw.clone()).map_err(|_| invalid())?;
+    if items
+        .iter()
+        .any(|a| a.kind == "file" && a.size_bytes > file_limit)
+    {
+        return Err(invalid());
+    }
+    Ok(items)
+}
+
+async fn prepare_question_attachments(
     attachments_dir: &std::path::Path,
     thread_id: &str,
     answers: Option<&Value>,
     raw_by_question: &Value,
-) -> Result<(Value, Value, Vec<std::path::PathBuf>), RpcFailure> {
+    file_limit: u64,
+) -> Result<(Value, Value, crate::attachment_store::ClaimedPaths), RpcFailure> {
     let invalid = || failure("Unsupported or invalid orchestration command");
     let by_question = raw_by_question.as_object().ok_or_else(invalid)?;
     let mut parsed_entries = Vec::with_capacity(by_question.len());
     let mut total_count = 0usize;
     let mut total_images = 0usize;
+    let mut image_bytes = 0u64;
     for (question_id, value) in by_question {
-        let list: Vec<crate::attachment_store::Attachment> =
-            serde_json::from_value(value.clone()).map_err(|_| invalid())?;
+        let list = decode_attachments(value, file_limit)?;
         total_count += list.len();
-        total_images += list
-            .iter()
-            .filter(|a| {
-                a.kind == "image"
-                    || ["image/gif", "image/jpeg", "image/png", "image/webp"]
-                        .contains(&a.mime_type.to_ascii_lowercase().as_str())
-            })
-            .count();
+        for image in list.iter().filter(|a| a.counts_as_image()) {
+            total_images += 1;
+            image_bytes = image_bytes.saturating_add(image.size_bytes);
+        }
         parsed_entries.push((question_id.clone(), list));
     }
     if total_count > 100 {
@@ -5154,17 +5236,17 @@ fn prepare_question_attachments(
         ));
     }
 
-    let mut claimed_paths = Vec::new();
+    if image_bytes > crate::attachment_store::MAX_TOTAL_IMAGE_BYTES {
+        return Err(failure("Images can total up to 80 MiB per message or question response. Use smaller images or send fewer at once."));
+    }
+    let mut claimed_paths = crate::attachment_store::ClaimedPaths::default();
     let mut claimed_map = serde_json::Map::new();
     for (question_id, list) in parsed_entries {
-        let (claimed, paths) = match crate::attachment_store::claim(attachments_dir, thread_id, &list) {
-            Ok(result) => result,
-            Err(err) => {
-                crate::attachment_store::release(&claimed_paths);
-                return Err(failure(&err));
-            }
-        };
-        claimed_paths.extend(paths);
+        let (claimed, paths) =
+            crate::attachment_store::claim_for_send(attachments_dir, thread_id, &list)
+                .await
+                .map_err(|err| failure(&err))?;
+        claimed_paths.append(paths);
         claimed_map.insert(
             question_id,
             serde_json::to_value(&claimed).expect("attachment serialization"),
@@ -5185,7 +5267,6 @@ fn prepare_question_attachments(
         for attachment in &list {
             let Some(path) = crate::attachment_paths::find_by_id(attachments_dir, &attachment.id)
             else {
-                crate::attachment_store::release(&claimed_paths);
                 return Err(failure(&format!(
                     "Attachment '{}' is no longer available. Attach it again.",
                     attachment.name
@@ -5466,6 +5547,8 @@ async fn resolve_relay_client_status(secrets_dir: &std::path::Path) -> Value {
 
 #[cfg(test)]
 mod tests {
+    mod thread_groups;
+
     #[cfg(unix)]
     #[tokio::test]
     async fn auth_retirement_stops_only_bound_sessions() {
@@ -6087,6 +6170,131 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
     #[tokio::test]
+    async fn upload_route_scopes_config_subscription_and_url_to_one_socket() {
+        use crate::attachment_store::{MAX_DIRECT_FILE_BYTES, MAX_FILE_BYTES};
+        let (mut app, principal) = setup();
+        let root = app.auth.replay_dir.clone();
+        app.attachments_dir = root.join("attachments");
+        app.settings = Arc::new(crate::settings::Settings::new(root.join("settings.json")));
+        // Serve the empty test catalog from cache, without probing local providers.
+        let settings =
+            crate::provider::session_registry::read_provider_settings(Some(app.settings.path()))
+                .unwrap();
+        *app.sessions.discovery_settings.lock().unwrap() = Some(json!({
+            "providerInstances": settings.get("providerInstances"),
+            "secretProviders": settings.get("secretProviders"),
+        }));
+        *app.provider_cache.lock().unwrap() = Some(vec![]);
+        let shared = Arc::new(app);
+        let local = shared.clone().with_upload_route(UploadRoute::Loopback);
+        let tailnet = shared.clone().with_upload_route(UploadRoute::Tailnet);
+        let mut mint = request(
+            "attachments.createUploadUrl",
+            json!({"type":"file","name":"x.bin","mimeType":"application/octet-stream","sizeBytes":MAX_DIRECT_FILE_BYTES}),
+        );
+        mint.headers
+            .push(("x-t3-internal-socket-peer".into(), "127.0.0.1".into()));
+        for (app, expected) in [
+            (&local, json!({"maxUploadBytes": MAX_DIRECT_FILE_BYTES})),
+            (
+                &tailnet,
+                json!({"maxUploadBytes": MAX_DIRECT_FILE_BYTES, "tailscalePeer": true}),
+            ),
+            (&shared, json!({"maxUploadBytes": MAX_FILE_BYTES})),
+        ] {
+            let config = app
+                .dispatch(principal.clone(), request("server.getConfig", json!({})))
+                .await
+                .unwrap();
+            assert_eq!(
+                config["environment"]["capabilities"]["fileAttachments"],
+                expected
+            );
+            let mut rx = app
+                .stream(
+                    principal.clone(),
+                    &request("subscribeServerConfig", json!({})),
+                )
+                .unwrap();
+            let snapshot = rx.recv().await.unwrap().unwrap();
+            assert_eq!(
+                snapshot[0]["config"]["environment"]["capabilities"]["fileAttachments"],
+                expected
+            );
+            assert_eq!(
+                app.descriptor()["capabilities"]["fileAttachments"],
+                json!({"maxUploadBytes":MAX_FILE_BYTES})
+            );
+            let result = app.dispatch(principal.clone(), mint.clone()).await;
+            if app.upload_route == UploadRoute::Restricted {
+                assert!(result.is_err());
+            } else {
+                let result = result.unwrap();
+                let token = result["relativeUrl"]
+                    .as_str()
+                    .unwrap()
+                    .strip_prefix("/api/attachments/upload/")
+                    .unwrap();
+                let claims =
+                    crate::attachment_store::verify_upload(&app.auth.signing_key, token, 0)
+                        .unwrap();
+                assert_eq!(claims.size_bytes, MAX_DIRECT_FILE_BYTES);
+            }
+        }
+        mint.payload["sizeBytes"] = json!(MAX_DIRECT_FILE_BYTES + 1);
+        assert!(local
+            .dispatch(principal.clone(), mint.clone())
+            .await
+            .is_err());
+        mint.payload["sizeBytes"] = json!(MAX_FILE_BYTES);
+        mint.payload["fullSizeBytes"] = json!(MAX_DIRECT_FILE_BYTES);
+        assert!(local.dispatch(principal, mint).await.is_err());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn question_attachments_share_the_image_budget_across_answers() {
+        let dir = std::env::temp_dir().join(format!("question-images-{}", uuid::Uuid::new_v4()));
+        let image = |i| {
+            json!({
+                "type":"image", "id":format!("image-{i}"), "name":"x.png", "mimeType":"image/png",
+                "sizeBytes":crate::attachment_store::MAX_IMAGE_BYTES
+            })
+        };
+        let questions = json!({"a":(0..5).map(image).collect::<Vec<_>>(), "b":(5..9).map(image).collect::<Vec<_>>()});
+        let result = prepare_question_attachments(
+            &dir,
+            "thread",
+            None,
+            &questions,
+            crate::attachment_store::MAX_DIRECT_FILE_BYTES,
+        )
+        .await;
+        let Err(RpcFailure::Die(error)) = result else {
+            panic!("expected image budget error")
+        };
+        assert!(error.to_string().contains("80 MiB"));
+    }
+
+    #[test]
+    fn message_ingestion_checks_full_size_and_keeps_agent_limits() {
+        use crate::attachment_store::{MAX_DIRECT_FILE_BYTES, MAX_FILE_BYTES};
+        let wire = json!([{
+            "type":"file", "id":"test", "name":"x.bin", "mimeType":"application/octet-stream",
+            "sizeBytes":MAX_FILE_BYTES, "fullSizeBytes":MAX_DIRECT_FILE_BYTES
+        }]);
+        assert!(decode_attachments(&wire, MAX_FILE_BYTES).is_err());
+        for (source, author) in [("mcp", "user"), ("provider", "agent"), ("web", "agent")] {
+            let limit = message_file_limit(MAX_DIRECT_FILE_BYTES, source, author);
+            assert!(decode_attachments(&wire, limit).is_err());
+        }
+        let limit = message_file_limit(MAX_DIRECT_FILE_BYTES, "web", "user");
+        let parsed = decode_attachments(&wire, limit).unwrap();
+        assert_eq!(parsed[0].size_bytes, MAX_DIRECT_FILE_BYTES);
+        assert_eq!(json!(parsed), wire);
+    }
+
+    #[tokio::test]
     async fn upload_rpc_issues_usable_token_and_deletes_pending_file() {
         let (mut app, mut principal) = setup();
         let create_request = request(
@@ -6536,12 +6744,14 @@ mod tests {
     #[test]
     fn descriptor_reports_database_migration_head() {
         let (app, _) = setup();
+        let future = crate::migration_history::LATEST_MIGRATION_ID + 1;
         {
             let db = app.auth.db.lock().unwrap();
-            db.execute_batch("CREATE TABLE effect_sql_migrations(migration_id INTEGER); INSERT INTO effect_sql_migrations VALUES (120);").unwrap();
+            db.execute_batch("CREATE TABLE effect_sql_migrations(migration_id INTEGER);").unwrap();
+            db.execute("INSERT INTO effect_sql_migrations VALUES (?1)", [future]).unwrap();
         }
         let next = Application::new(app.auth.clone(), "env".into(), "host".into());
-        assert_eq!(next.descriptor()["databaseMigration"], 120);
+        assert_eq!(next.descriptor()["databaseMigration"], future);
     }
     #[tokio::test]
     async fn project_create_is_not_a_v2_orchestration_command() {

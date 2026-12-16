@@ -2,7 +2,7 @@
 // useEnvironmentIdentificationMode's built-in-theme rule.
 import { expect, test } from "nsh/test";
 import {
-  DEFAULT_ENVIRONMENT_IDENTIFICATION_MODE, environmentIdentificationOptions, resolveEffectiveMode, resolvePillLabel, resolveSidebarStageBackdropVariant, resolveStageLabel,
+  appStageLabel, DEFAULT_ENVIRONMENT_IDENTIFICATION_MODE, environmentIdentificationOptions, resolveEffectiveMode, resolvePillLabel, resolveSidebarStageBackdropVariant, resolveStageLabel,
 } from "./environmentIdentification";
 
 test("the default mode is artwork and follows the stage: the port's Dev stage draws the blueprint", () => {
@@ -13,6 +13,14 @@ test("the default mode is artwork and follows the stage: the port's Dev stage dr
   expect(resolveSidebarStageBackdropVariant("Latest", "nightly-artwork")).toBe("nightly");
   expect(resolveSidebarStageBackdropVariant("Dev", "pill")).toBeNull();
   expect(resolveSidebarStageBackdropVariant("Dev", "none")).toBeNull();
+});
+
+test("a release build is Latest and shows no artwork or pill; any other build is Dev", () => {
+  expect(appStageLabel("latest")).toBe("Latest");
+  expect(appStageLabel("dev")).toBe("Dev");
+  expect(appStageLabel(undefined)).toBe("Dev");
+  expect(resolveSidebarStageBackdropVariant(appStageLabel("latest"))).toBeNull();
+  expect(resolvePillLabel(appStageLabel("latest"))).toBeNull();
 });
 
 test("a nightly server version makes the stage Nightly", () => {

@@ -15,6 +15,12 @@ use std::{
     time::UNIX_EPOCH,
 };
 
+mod contract;
+pub use contract::Attachment;
+pub(crate) use contract::{
+    MAX_DIRECT_FILE_BYTES, MAX_FILE_BYTES, MAX_IMAGE_BYTES, MAX_TOTAL_IMAGE_BYTES,
+};
+
 type HmacSha256 = Hmac<Sha256>;
 
 /// Remove stored attachments and extracted-text sidecars. Missing files are
@@ -120,16 +126,6 @@ pub fn sweep_if_due(dir: &Path, now_ms: i64) -> usize {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Attachment {
-    #[serde(rename = "type")]
-    pub kind: String,
-    pub id: String,
-    pub name: String,
-    pub mime_type: String,
-    pub size_bytes: u64,
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct UploadClaims {
     pub version: u8,
     pub kind: String,
@@ -192,21 +188,35 @@ pub fn create_upload(
     size: u64,
     now_ms: i64,
 ) -> Result<(UploadClaims, String), &'static str> {
+    create_upload_with_limit(key, kind, name, mime, size, now_ms, MAX_FILE_BYTES)
+}
+
+fn valid_upload(kind: &str, mime: &str, size: u64, file_limit: u64) -> bool {
+    match kind {
+        "image" => {
+            (1..=MAX_IMAGE_BYTES).contains(&size)
+                && ["image/gif", "image/jpeg", "image/png", "image/webp"].contains(&mime)
+        }
+        "file" => (1..=file_limit.min(MAX_DIRECT_FILE_BYTES)).contains(&size),
+        _ => false,
+    }
+}
+
+pub(crate) fn create_upload_with_limit(
+    key: &[u8],
+    kind: &str,
+    name: &str,
+    mime: &str,
+    size: u64,
+    now_ms: i64,
+    file_limit: u64,
+) -> Result<(UploadClaims, String), &'static str> {
     let name = name.trim();
     let mime = mime.trim();
     if name.is_empty()
-        || name.encode_utf16().count() > 255
         || mime.is_empty()
         || mime.encode_utf16().count() > 100
-        || size == 0
-        || !match kind {
-            "image" => {
-                size <= 10 * 1024 * 1024
-                    && ["image/gif", "image/jpeg", "image/png", "image/webp"].contains(&mime)
-            }
-            "file" => size <= 50 * 1024 * 1024,
-            _ => false,
-        }
+        || !valid_upload(kind, mime, size, file_limit)
     {
         return Err("Invalid attachment upload.");
     }
@@ -216,6 +226,9 @@ pub fn create_upload(
     } else {
         name.into()
     };
+    if name.encode_utf16().count() > 255 {
+        return Err("Invalid attachment upload.");
+    }
     let ext = file_extension(&name);
     let id = pending_id(if kind == "file" { Some(&ext) } else { None });
     let claims = UploadClaims {
@@ -253,7 +266,12 @@ pub fn verify_upload(key: &[u8], token: &str, now_ms: i64) -> Option<UploadClaim
         || c.kind != "attachment-upload"
         || c.expires_at <= now_ms
         || parse_id(&c.attachment_id)?.thread_segment != "pending"
-        || extension(&c.attachment_type, &c.name, &c.mime_type).is_none()
+        || !valid_upload(
+            &c.attachment_type,
+            &c.mime_type,
+            c.size_bytes,
+            MAX_DIRECT_FILE_BYTES,
+        )
     {
         return None;
     }
@@ -300,14 +318,30 @@ pub fn publish_part(dir: &Path, c: &UploadClaims, part: &Path) -> Result<(), Upl
     }
     let ext = extension(&c.attachment_type, &c.name, &c.mime_type).ok_or(UploadError::Io)?;
     let dest = dir.join(format!("{}{ext}", c.attachment_id));
-    let (size, digest) = file_digest(part)?;
-    if size != c.size_bytes {
-        return Err(UploadError::Size(size, c.size_bytes));
+    let meta = fs::symlink_metadata(part).map_err(|_| UploadError::Io)?;
+    if !meta.is_file()
+        || !valid_upload(
+            &c.attachment_type,
+            &c.mime_type,
+            c.size_bytes,
+            MAX_DIRECT_FILE_BYTES,
+        )
+    {
+        return Err(UploadError::Io);
     }
-    let compare = || match file_digest(&dest) {
-        Ok((n, existing)) if n == size && existing == digest => Ok(()),
-        Ok(_) => Err(UploadError::Conflict),
-        Err(e) => Err(e),
+    if meta.len() != c.size_bytes {
+        return Err(UploadError::Size(meta.len(), c.size_bytes));
+    }
+    // Hash only on retry, and never buffer either copy of a multi-GiB file.
+    let compare = || {
+        let existing = fs::symlink_metadata(&dest).map_err(|_| UploadError::Io)?;
+        if !existing.is_file()
+            || existing.len() != c.size_bytes
+            || file_digest(&dest)? != file_digest(part)?
+        {
+            return Err(UploadError::Conflict);
+        }
+        Ok(())
     };
     match fs::hard_link(part, &dest) {
         Ok(()) => Ok(()),
@@ -324,7 +358,8 @@ pub fn publish_part(dir: &Path, c: &UploadClaims, part: &Path) -> Result<(), Upl
             };
             let copy =
                 fs::File::open(part).and_then(|mut source| io::copy(&mut source, &mut target));
-            if copy.is_err() {
+            if !matches!(copy, Ok(n) if n == c.size_bytes) {
+                drop(target);
                 let _ = fs::remove_file(dest);
                 return Err(UploadError::Io);
             }
@@ -336,56 +371,25 @@ pub fn publish_upload(dir: &Path, c: &UploadClaims, bytes: &[u8]) -> Result<(), 
     if bytes.len() as u64 != c.size_bytes {
         return Err(UploadError::Size(bytes.len() as u64, c.size_bytes));
     }
-    if parse_id(&c.attachment_id).is_none_or(|p| p.thread_segment != "pending") {
+    // Only the streaming HTTP endpoint can admit large files on a verified route.
+    if !valid_upload(
+        &c.attachment_type,
+        &c.mime_type,
+        c.size_bytes,
+        MAX_FILE_BYTES,
+    ) {
         return Err(UploadError::Io);
     }
-    fs::create_dir_all(dir).map_err(|_| UploadError::Io)?;
-    let ext = extension(&c.attachment_type, &c.name, &c.mime_type).ok_or(UploadError::Io)?;
-    let dest = dir.join(format!("{}{ext}", c.attachment_id));
-    let part = dir.join(format!("{}.{}.part", c.attachment_id, uuid::Uuid::new_v4()));
-    let result = (|| {
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&part)
-            .map_err(|_| UploadError::Io)?;
-        f.write_all(bytes).map_err(|_| UploadError::Io)?;
-        match fs::hard_link(&part, &dest) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                if fs::read(&dest).map_err(|_| UploadError::Io)? == bytes {
-                    Ok(())
-                } else {
-                    Err(UploadError::Conflict)
-                }
-            }
-            Err(_) => {
-                let mut out = match fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&dest)
-                {
-                    Ok(f) => f,
-                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                        return if fs::read(&dest).map_err(|_| UploadError::Io)? == bytes {
-                            Ok(())
-                        } else {
-                            Err(UploadError::Conflict)
-                        }
-                    }
-                    Err(_) => return Err(UploadError::Io),
-                };
-                if out.write_all(bytes).is_err() {
-                    let _ = fs::remove_file(&dest);
-                    return Err(UploadError::Io);
-                }
-                Ok(())
-            }
-        }
-    })();
+    let part = upload_part_path(dir, c)?;
+    let mut file = fs::File::create_new(&part).map_err(|_| UploadError::Io)?;
+    let result = file.write_all(bytes).map_err(|_| UploadError::Io);
+    drop(file);
+    let result = result.and_then(|_| publish_part(dir, c, &part));
     let _ = fs::remove_file(part);
     if result.is_ok() {
-        crate::document_text::ensure(&dest);
+        if let Some(dest) = find_by_id(dir, &c.attachment_id) {
+            crate::document_text::ensure(&dest);
+        }
     }
     result
 }
@@ -403,6 +407,49 @@ pub fn release(paths: &[PathBuf]) {
         let _ = fs::remove_file(format!("{}.txt", p.display()));
     }
 }
+/// Keep rollback attached to the worker result even if the RPC is cancelled
+/// during a large copy. Only the successful, persisted message keeps its files.
+#[derive(Default)]
+pub(crate) struct ClaimedPaths(Vec<PathBuf>);
+
+impl ClaimedPaths {
+    pub(crate) fn keep(mut self) {
+        self.0.clear();
+    }
+
+    pub(crate) fn append(&mut self, mut other: Self) {
+        self.0.append(&mut other.0);
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl Drop for ClaimedPaths {
+    fn drop(&mut self) {
+        release(&self.0);
+    }
+}
+
+pub(crate) async fn claim_for_send(
+    dir: &Path,
+    thread: &str,
+    attachments: &[Attachment],
+) -> Result<(Vec<Attachment>, ClaimedPaths), String> {
+    if attachments.is_empty() {
+        return Ok((Vec::new(), ClaimedPaths::default()));
+    }
+    let dir = dir.to_owned();
+    let thread = thread.to_owned();
+    let attachments = attachments.to_vec();
+    tokio::task::spawn_blocking(move || {
+        claim(&dir, &thread, &attachments).map(|(items, paths)| (items, ClaimedPaths(paths)))
+    })
+    .await
+    .map_err(|_| "Attachment claim worker failed.".to_owned())?
+}
+
 pub fn claim(
     dir: &Path,
     thread: &str,
@@ -411,15 +458,14 @@ pub fn claim(
     if attachments.len() > 100 {
         return Err("You can attach up to 100 files per message or question response.".into());
     }
+    for attachment in attachments {
+        attachment.validate()?;
+    }
     if attachments
         .iter()
-        .filter(|a| {
-            a.kind == "image"
-                || ["image/gif", "image/jpeg", "image/png", "image/webp"]
-                    .contains(&a.mime_type.to_ascii_lowercase().as_str())
-        })
+        .filter(|a| a.counts_as_image())
         .fold(0u64, |n, a| n.saturating_add(a.size_bytes))
-        > 80 * 1024 * 1024
+        > MAX_TOTAL_IMAGE_BYTES
     {
         return Err("Images can total up to 80 MiB per message or question response. Use smaller images or send fewer at once.".into());
     }
@@ -431,22 +477,28 @@ pub fn claim(
     let result = (|| {
         let mut output = Vec::new();
         for a in attachments {
-            let Some(parsed) = parse_id(&a.id) else {
+            let fail = |s: &str| format!("Attachment '{}' cannot be sent: {s}.", a.name);
+            let Some(parsed) = parse_id(&a.id).filter(|id| id.thread_segment == "pending") else {
+                // Existing references are not copied. Never trust a smaller
+                // declared size to turn a large stored file into a native image.
+                if matches!(a.kind.as_str(), "file" | "image") {
+                    match find_by_id(dir, &a.id).and_then(|p| fs::symlink_metadata(p).ok()) {
+                        Some(m) if !m.is_file() || m.len() != a.size_bytes => {
+                            return Err(fail("stored size does not match"))
+                        }
+                        None if a.size_bytes > MAX_FILE_BYTES => {
+                            return Err(fail("attachment not found"))
+                        }
+                        _ => {}
+                    }
+                }
                 output.push(a.clone());
                 continue;
             };
-            if parsed.thread_segment != "pending" {
-                output.push(a.clone());
-                continue;
-            }
-            let fail = |s: &str| format!("Attachment '{}' cannot be sent: {s}.", a.name);
             let src = find_by_id(dir, &a.id)
                 .ok_or_else(|| fail("attachment not found (removed or expired)"))?;
-            if fs::metadata(&src)
-                .map_err(|_| fail("attachment not found"))?
-                .len()
-                != a.size_bytes
-            {
+            let meta = fs::symlink_metadata(&src).map_err(|_| fail("attachment not found"))?;
+            if !meta.is_file() || meta.len() != a.size_bytes {
                 return Err(fail("stored size does not match"));
             }
             let mut b = a.clone();
@@ -470,8 +522,14 @@ pub fn claim(
             if path(dir, &b).as_ref() != Some(&dest) {
                 return Err(fail("attachment type does not match the upload"));
             }
-            fs::copy(&src, &dest)
-                .map_err(|_| format!("Failed to claim attachment '{}' for this thread.", a.name))?;
+            b.validate()?;
+            if !matches!(fs::copy(&src, &dest), Ok(n) if n == a.size_bytes) {
+                let _ = fs::remove_file(&dest);
+                return Err(format!(
+                    "Failed to claim attachment '{}' for this thread.",
+                    a.name
+                ));
+            }
             paths.push(dest.clone());
             let side = PathBuf::from(format!("{}.txt", src.display()));
             let target = PathBuf::from(format!("{}.txt", dest.display()));
@@ -496,6 +554,9 @@ pub fn claim(
         }
     }
 }
+#[cfg(test)]
+mod large_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -46,8 +46,12 @@ export function FilesPanel(props: FilesPanelProps) {
   const searching = () => query().trim() !== "" && searched()?.query !== query().trim();
   let generation = 0;
   let listRef: ListRef | null = null;
-  let followedReveal: string | null = null;
-  const stopFollowingReveal = () => { followedReveal = null; };
+  const followedReveal = signal<string | null>(null);
+  const stopFollowingReveal = () => followedReveal.set(null);
+  // The patched View.onWheel consumes the gesture instead of scrolling the List.
+  // Observe native scrolling, ignoring layout and our own scrollToIndex below.
+  let revealing = false;
+  let lastOffset = 0;
 
   // FileBrowserPanel's useProjectPathSearch: the query goes to `projects.searchEntries` after a short pause.
   effect(() => {
@@ -106,10 +110,10 @@ export function FilesPanel(props: FilesPanelProps) {
   // loadFileAncestors: the selected file's folders are read (each once) and opened, so the tree reveals it.
   effect(() => {
     const selected = props.selectedPath?.();
-    if (!selected) { followedReveal = null; return; }
+    if (!selected) { stopFollowingReveal(); return; }
     if (rootState() !== "ready") return;
     untracked(() => {
-      followedReveal = selected;
+      followedReveal.set(selected);
       const segments = selected.split("/");
       const ancestors = segments.slice(1).map((_segment, index) => segments.slice(0, index + 1).join("/"));
       if (ancestors.length === 0) return;
@@ -121,13 +125,17 @@ export function FilesPanel(props: FilesPanelProps) {
 
   // Keep the revealed item scrolled into view as restored/parent folders finish loading above it.
   effect(() => {
-    const target = followedReveal;
+    const target = followedReveal();
     const currentRows = rows();
     if (!target || !listRef || rootState() !== "ready") return;
     const index = currentRows.findIndex((row) => row.path === target);
-    if (index >= 0) {
-      requestAnimationFrame(() => listRef?.scrollToIndex({ index, animated: false, viewPosition: 0.5 }));
-    }
+    if (index < 0) return;
+    let frame = requestAnimationFrame(() => {
+      revealing = true;
+      listRef?.scrollToIndex({ index, animated: false, viewPosition: 0.5 });
+      frame = requestAnimationFrame(() => { revealing = false; });
+    });
+    return () => { cancelAnimationFrame(frame); revealing = false; };
   });
 
   // FileBrowserPanel.tsx:382 useWorkspaceMutationRefresh (minimal hook, shell-stores fix): the open folders re-read in place (no blank) after agent edits.
@@ -192,7 +200,8 @@ export function FilesPanel(props: FilesPanelProps) {
           placeholder="Search files"
           value={query()}
           onChange={(event) => query.set(event.value)}
-          onKeyPress={(event) => { if (event.key === "Escape") query.set(""); }}
+          onFocus={stopFollowingReveal}
+          onKeyPress={(event) => { stopFollowingReveal(); if (event.key === "Escape") query.set(""); }}
           class="h-7 min-w-0 flex-1 rounded-lg bg-transparent px-2 text-sm text-foreground"
         />
         {directories().length > 0 && !searchOn() ? (
@@ -216,8 +225,12 @@ export function FilesPanel(props: FilesPanelProps) {
       {searchOn() && !searching() && !searchError() && rows().length === 0 ? <Text class="px-3 py-4 text-xs text-muted-foreground">No matching files.</Text> : null}
       {!searchOn() && rootState() === "ready" && rows().length === 0 ? <Text class="px-3 py-4 text-xs text-muted-foreground">This folder is empty.</Text> : null}
       {!accessBlocked() && rootState() === "ready" ? (
-        <View class="min-h-0 flex-1" onWheel={stopFollowingReveal}>
-        <List ref={(node: ListRef) => { listRef = node; }} onPressDown={stopFollowingReveal} onKeyPress={stopFollowingReveal} each={rows()} keyExtractor={(row) => row.path} class="min-h-0 w-full flex-1" contentClass="w-full pb-2" testID="Project files">
+        <List ref={(node: ListRef) => { listRef = node; }} onPressDown={stopFollowingReveal} onScrollDragStart={stopFollowingReveal}
+          onScroll={({ offset }) => {
+            if (!revealing && offset.y !== lastOffset) stopFollowingReveal();
+            lastOffset = offset.y;
+          }}
+          each={rows()} keyExtractor={(row) => row.path} class="min-h-0 w-full flex-1" contentClass="w-full pb-2" testID="Project files">
           {(row) => { let rowNode: ViewRef | null = null; return (
             <View
               ref={(node: ViewRef) => { rowNode = node; }}
@@ -226,7 +239,7 @@ export function FilesPanel(props: FilesPanelProps) {
               accessibilityState={{ expanded: row().kind === "directory" ? row().expanded : undefined, selected: props.selectedPath?.() === row().path }}
               onPress={() => toggle(row())}
               onContextMenu={(event) => void showFileMenu({ cwd: props.cwd, relativePath: row().path, kind: row().kind === "directory" ? "folder" : "file" }, event.pagePosition, () => {}, rpc)}
-              onPressDown={(event) => { pressStart = { path: row().path, at: event.pagePosition }; }}
+              onPressDown={(event) => { stopFollowingReveal(); pressStart = { path: row().path, at: event.pagePosition }; }}
               onMouseMove={(event) => { pointer = { path: row().path, at: event.pagePosition }; }}
               onPanStart={() => {
                 const selection = props.selectedPath?.();
@@ -249,7 +262,6 @@ export function FilesPanel(props: FilesPanelProps) {
             </View>
           );}}
         </List>
-        </View>
       ) : null}
     </View>
   );

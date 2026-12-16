@@ -121,7 +121,25 @@ pub const MANIFEST: &[(i64, &str)] = &[
     (117, "WorkflowMailSender"),
     (118, "WorkflowPools"),
     (119, "WorkflowRunSubject"),
+    (120, "PeerLinkReachabilityErrors"),
+    (121, "AgentFeedbackErrorCode"),
+    (122, "WorkflowOpenedRunReceipts"),
+    (123, "WorkflowRunTagIndex"),
+    (124, "PullRequestThreadIndex"),
+    (125, "WorkflowRunReferenceLookup"),
+    (126, "ScheduledTaskPendingOutcome"),
+    (127, "ScheduledRunPromptIndex"),
+    (128, "RunRestartContinuationIndex"),
+    (129, "PendingSettleScripts"),
+    (130, "CleanMessageSearchIndex"),
+    (131, "WorkflowRunResultPreviews"),
+    (132, "DropCommandReceiptSequenceIndex"),
+    (133, "StripStoredToolOutputImageBytes"),
+    (134, "RefreshLinkLabelSearchText"),
+    (135, "ScheduledTaskGateScript"),
 ];
+
+pub const LATEST_MIGRATION_ID: i64 = MANIFEST[MANIFEST.len() - 1].0;
 
 /// Report V2 migrations that an id-only migrator would silently skip.
 /// Reconcile legacy preview migrations before invoking this guard.
@@ -151,7 +169,7 @@ pub fn skipped_v2(recorded: &[(i64, String)], through: Option<i64>) -> Vec<Strin
 }
 
 pub fn has_pending(recorded: &[(i64, String)]) -> bool {
-    recorded.iter().map(|(id, _)| *id).max().unwrap_or(0) < 119
+    recorded.iter().map(|(id, _)| *id).max().unwrap_or(0) < LATEST_MIGRATION_ID
         || recorded
             .iter()
             .any(|(id, name)| (*id == 53 || *id == 54) && name == "OrchestrationV2")

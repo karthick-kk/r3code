@@ -27,7 +27,7 @@ test("no managed policy error and no prior build (or the same one) offers Releas
 });
 
 test("STARTUP_RECOVERY_RELEASES_URL points at the project's own releases page", () => {
-  expect(STARTUP_RECOVERY_RELEASES_URL).toBe("https://github.com/pingdotgg/t3code/releases");
+  expect(STARTUP_RECOVERY_RELEASES_URL).toBe("https://github.com/jasonkneen/r3code/releases");
 });
 
 test("present/clear drive the signal other code (the screen, the coordinators) reads", () => {

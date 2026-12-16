@@ -271,7 +271,7 @@ mod tests {
         let path = root.join("statev2.sqlite");
         let db = Connection::open(&path).unwrap();
         db.execute_batch(r#"
-            CREATE TABLE orchestration_v2_projection_threads(thread_id TEXT, payload_json TEXT);
+            CREATE TABLE orchestration_v2_projection_threads(thread_id TEXT, payload_json TEXT, archived_at TEXT, deleted_at TEXT);
             CREATE TABLE orchestration_v2_projection_messages(thread_id TEXT, role TEXT, streaming INTEGER, payload_json TEXT, search_text TEXT);
             CREATE VIRTUAL TABLE orchestration_v2_message_search USING fts5(text, content='', contentless_delete=1, tokenize='trigram');
             INSERT INTO orchestration_v2_projection_messages(rowid, thread_id, role, streaming, payload_json) VALUES

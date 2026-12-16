@@ -44,6 +44,8 @@ export function settingsSearchAvailability(): SettingsSearchAvailability {
     managedTunnelActive: false,
     // usePeerLinkHosts: offersLinkedEnvironments (capabilities.peerLinks and the Linked environments beta).
     hasPeerLinkHost: (connected && capabilities?.peerLinks === true && serverSettings()?.linkedEnvironmentsEnabled === true) || hasSavedPeerLinkHost,
+    hasThreadGroupsEnvironment: (connected && capabilities?.threadGroups === true) || Object.entries(environmentConnections()).some(([id, connection]) =>
+      connection?.phase === "connected" && record(record(environmentConfigs()[id]?.environment)?.capabilities)?.threadGroups === true),
     hasFastWorktreeCheckoutEnvironment: connected && capabilities?.fastWorktreeCheckout === true,
     hasTextGeneratorsEnvironment: connected && providerLimits?.allowedDrivers === undefined,
     hasPrimaryEnvironment: connected,

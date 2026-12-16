@@ -25,6 +25,7 @@ import { configLoaded } from "./serverFacts";
 import { partitionActive, sortWorkingBySend } from "./workingShelf";
 import { withOptimisticWorking } from "./optimisticWorking";
 import { holdsWorkingPlace, workingReturnAt } from "./workingState";
+import { adjacentGroupMembers } from "./threadGroups";
 import { listedWithSubagentRequests } from "./subagentRequests";
 
 /** What the lists show: no subagents or side chats, a child's approval flagged on its parent, a send in flight Working. */
@@ -52,7 +53,7 @@ const bySettled = (a: Thread, b: Thread) => threadSettledAt(b) - threadSettledAt
 
 /** The folder's own rows: active threads only, newest first. */
 export function folderThreads(project: Project, now = minuteNow()): Thread[] {
-  return sortWorkingBySend(listedThreads(visibleProjectThreads(project)).filter((thread) => resolveSection(thread, now, configLoaded()) === "active"));
+  return adjacentGroupMembers(sortWorkingBySend(listedThreads(visibleProjectThreads(project)).filter((thread) => resolveSection(thread, now, configLoaded()) === "active")));
 }
 
 /** boringSidebarEnabled: project folders in place of one flat active list and no Working shelf. */
@@ -72,7 +73,7 @@ export function sidebarSections(now = minuteNow()): SidebarSections {
   const loaded = configLoaded();
   const sectionOf = (thread: Thread) => resolveSection(thread, now, loaded);
   const common = {
-    pinned: sortPinnedByKey(matching.filter((thread) => sectionOf(thread) === "pinned")),
+    pinned: adjacentGroupMembers(sortPinnedByKey(matching.filter((thread) => sectionOf(thread) === "pinned"))),
     snoozed: matching.filter((thread) => sectionOf(thread) === "snoozed")
       .sort((a, b) => (a.meta?.snoozedUntil ?? 0) - (b.meta?.snoozedUntil ?? 0)),
     settled: matching.filter((thread) => sectionOf(thread) === "settled").sort(bySettled),
@@ -80,7 +81,7 @@ export function sidebarSections(now = minuteNow()): SidebarSections {
   if (boringSidebar()) {
     return {
       ...common,
-      loose: sortWorkingBySend(listedThreads(unpinnedLooseThreads()).filter((thread) => threadMatchesQuery(thread.title) && inProjectScope(scope, thread.projectId) && sectionOf(thread) === "active")),
+      loose: adjacentGroupMembers(sortWorkingBySend(listedThreads(unpinnedLooseThreads()).filter((thread) => threadMatchesQuery(thread.title) && inProjectScope(scope, thread.projectId) && sectionOf(thread) === "active"))),
       working: [],
       projects: sortSidebarProjects(groupSidebarProjects(sidebarProjects(), { environmentId: String(serverEnvironment()?.environmentId ?? ""), globalMode: settingValue("sidebarProjectGroupingMode"), overrides: settingValue("sidebarProjectGroupingOverrides") }), settingValue("sidebarProjectSortOrder"))
         .filter((project) => inProjectScope(scope, project.id))
@@ -95,8 +96,8 @@ export function sidebarSections(now = minuteNow()): SidebarSections {
   const { working, rest } = partitionActive(active, shelf, holdsWorkingPlace, workingReturnAt);
   return {
     ...common,
-    loose: shelf ? rest : sortActiveByKey(rest),
-    working,
+    loose: adjacentGroupMembers(shelf ? rest : sortActiveByKey(rest)),
+    working: adjacentGroupMembers(working),
     projects: [],
   };
 }

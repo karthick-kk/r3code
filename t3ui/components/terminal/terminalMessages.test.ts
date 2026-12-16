@@ -1,5 +1,5 @@
 import { expect, test } from "nsh/test";
-import { clampGrid, createPostOnce, createResizeGate, createScreenBuffer, createSnapshotGate, type Grid, type Scheduler } from "./terminalMessages";
+import { clampGrid, createPostOnce, createResizeGate, createScreenBuffer, createSnapshotGate, terminalWriteChunk, type Grid, type Scheduler } from "./terminalMessages";
 import { MAX_PERSISTENT_DRAWERS, drawerShown, nextMountedDrawers, type DrawerTarget } from "./persistentDrawers";
 
 test("font and theme messages go out only when their value changed, and again after a page reload", () => {
@@ -101,4 +101,32 @@ test("the screen buffer keeps the snapshot and the output since, so a reloaded p
   expect(screen.text()).toBe("line-two-xxxxxxxx\nline-3\n");
   screen.clear();
   expect(screen.text()).toBe("");
+});
+
+test("write chunks at the protocol limit never separate UTF-16 surrogate pairs", () => {
+  const prefix = "a".repeat(65_535);
+  const input = prefix + "😀" + prefix + "!";
+  const first = terminalWriteChunk(input);
+  const second = terminalWriteChunk(input.slice(first.length));
+  const last = terminalWriteChunk(input.slice(first.length + second.length));
+  expect(first.length).toBe(65_535);
+  expect(second.length).toBe(65_536);
+  expect(second.startsWith("😀")).toBe(true);
+  expect(first + second + last === input).toBe(true);
+  expect(terminalWriteChunk(prefix.slice(1) + "😀x").endsWith("😀")).toBe(true);
+  expect(terminalWriteChunk(prefix + "xy").endsWith("x")).toBe(true);
+});
+
+test("a clipped screen never starts on a low surrogate and only a full reset restores the base", () => {
+  const screen = createScreenBuffer(4);
+  expect(screen.intact()).toBe(false);
+  screen.note({ type: "reset", data: "a😀" });
+  expect(screen.intact()).toBe(true);
+  screen.note({ type: "output", data: "bcd" });
+  expect(screen.text()).toBe("bcd");
+  expect(screen.intact()).toBe(false);
+  screen.note({ type: "reset", data: "" });
+  expect(screen.intact()).toBe(true);
+  screen.clear();
+  expect(screen.intact()).toBe(false);
 });

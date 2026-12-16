@@ -1,3 +1,6 @@
+import { fileAttachmentTooLargeMessage, MAX_DIRECT_FILE_BYTES, MAX_FILE_BYTES } from "../../backend/attachments";
+export { fileAttachmentTooLargeMessage };
+
 // useComposerAttachmentIntake + client-runtime textPaste.ts / state/attachments.ts: the copy and rules for taking files
 // and large pastes into the draft.
 
@@ -27,15 +30,6 @@ export function formatAttachmentSize(sizeBytes: number): string {
   return kilobytes >= 1024 ? `${(sizeBytes / (1024 * 1024)).toFixed(1)} MB` : `${kilobytes} KB`;
 }
 
-export function fileAttachmentTooLargeMessage(name: string, maxUploadBytes: number): string {
-  const maxUploadSize = maxUploadBytes >= 1024 * 1024 && maxUploadBytes % (1024 * 1024) === 0
-    ? `${maxUploadBytes / (1024 * 1024)} MB`
-    : maxUploadBytes >= 1024 && maxUploadBytes % 1024 === 0
-      ? `${maxUploadBytes / 1024} KB`
-      : `${maxUploadBytes} ${maxUploadBytes === 1 ? "byte" : "bytes"}`;
-  return `'${name}' exceeds the ${maxUploadSize} attachment limit.`;
-}
-
 export const attachmentCountMessage = (max: number) => `You can attach up to ${max} files per message.`;
 
 /**
@@ -55,6 +49,23 @@ export type PasteFold =
   | { kind: "attach"; name: string; file: File }
   | { kind: "refuse"; title: string; description: string };
 
+/** Avoid constructing a potentially much larger UTF-8 Blob just to reject it. */
+export function pastedTextFits(text: string, fileLimit: number): boolean {
+  const limit = Math.min(fileLimit, MAX_FILE_BYTES);
+  if (!Number.isSafeInteger(limit) || text.length > limit) return false;
+  if (text.length * 3 <= limit) return true;
+  let bytes = 0;
+  for (let at = 0; at < text.length;) {
+    let end = Math.min(text.length, at + PASTED_TEXT_ATTACHMENT_THRESHOLD_BYTES);
+    // A surrogate pair split across chunks would be counted as two replacement characters.
+    if (end < text.length && /[\uD800-\uDBFF]/.test(text[end - 1]!)) end--;
+    bytes += encoder.encode(text.slice(at, end)).byteLength;
+    if (bytes > limit) return false;
+    at = end;
+  }
+  return true;
+}
+
 /** foldPastedText: a large paste becomes a `pasted-text` file; one that cannot be attached and would overflow the prompt is refused. */
 export function foldPaste(input: { before: string; after: string; maxInputChars: number; canAttach: boolean; fileLimit: number | null; reservedNames: readonly string[] }): PasteFold {
   const run = insertedRun(input.before, input.after);
@@ -66,12 +77,12 @@ export function foldPaste(input: { before: string; after: string; maxInputChars:
     return { kind: "refuse", title: "Pasted text is too large for this message", description: "Remove some text or an attachment, then paste again." };
   }
   const name = nextPastedTextFileName(input.reservedNames);
-  const file = new File([run.text], name, { type: "text/plain;charset=utf-8" });
-  if (file.size > input.fileLimit) {
+  // Only a streamed path gets the higher cap, never an in-memory clipboard file.
+  if (!pastedTextFits(run.text, input.fileLimit)) {
     if (!wouldExceedInputLimit) return { kind: "inline" };
     return { kind: "refuse", title: "Pasted text is too large to attach", description: "Reduce the clipboard contents or save a smaller excerpt as a file." };
   }
-  return { kind: "attach", name, file };
+  return { kind: "attach", name, file: new File([run.text], name, { type: "text/plain;charset=utf-8" }) };
 }
 
 /** The info toast after a fold: `Large paste attached as <name>`. */
@@ -81,22 +92,20 @@ export function pasteFoldedToast(name: string, sizeBytes: number, mac: boolean):
 
 // --- composerAttachmentFiles.ts: the staging limit and the send blocks that follow from the server's upload capability ---
 
-const MAX_FILE_STAGING_BYTES = 50 * 1024 * 1024;
-
 export interface FileAttachmentCapabilityState {
   /** The environment has reported its capabilities (attachmentUploadsCapabilityKnown). */
   known: boolean;
   /** Uploads of any kind are offered. */
   supported: boolean;
-  /** The server's file upload limit in bytes; null or 0 when files are not accepted. */
+  /** The route- and host-limited file upload limit; null or 0 when files are not accepted. */
   maxFileBytes: number | null;
 }
 
 /** fileAttachmentStagingLimit: bytes a file may be before it is refused (null: files are not accepted). */
 export function fileAttachmentStagingLimit(input: FileAttachmentCapabilityState): number | null {
-  if (!input.known) return MAX_FILE_STAGING_BYTES;
-  if (!input.supported || input.maxFileBytes === null || input.maxFileBytes <= 0) return null;
-  return Math.min(input.maxFileBytes, MAX_FILE_STAGING_BYTES);
+  if (!input.known) return MAX_FILE_BYTES;
+  if (!input.supported || input.maxFileBytes === null || !Number.isSafeInteger(input.maxFileBytes) || input.maxFileBytes <= 0) return null;
+  return Math.min(input.maxFileBytes, MAX_DIRECT_FILE_BYTES);
 }
 
 /** fileAttachmentCapabilityBlockReason: why the files already in the draft cannot be sent (the send button's tooltip). */
@@ -129,8 +138,8 @@ export function attachmentBlockReason(input: FileAttachmentCapabilityState & {
  * Only unpersisted ones: an uploaded file keeps its server copy (hydrated files still need it), a restored entry without its
  * bytes has nothing to upload again from, and one that never started uploading has nothing to release.
  */
-export function attachmentsToReleaseOnUploadCapabilityLoss<T extends { kind: "image" | "file"; status: string; uploadedId?: string; file?: unknown }>(attachments: readonly T[]): T[] {
-  return attachments.filter((item) => !(item.kind === "file" && item.uploadedId !== undefined) && item.file !== undefined && (item.status === "uploading" || item.status === "uploaded" || item.uploadedId !== undefined));
+export function attachmentsToReleaseOnUploadCapabilityLoss<T extends { kind: "image" | "file"; status: string; uploadedId?: string; file?: unknown; rangeFile?: unknown }>(attachments: readonly T[]): T[] {
+  return attachments.filter((item) => !(item.kind === "file" && item.uploadedId !== undefined) && (item.file !== undefined || item.rangeFile !== undefined) && (item.status === "uploading" || item.status === "uploaded" || item.uploadedId !== undefined));
 }
 
 /** attachmentUploadQueue runUpload: the reasons shown on a failed upload (mint failure hides the server error; a non-2xx transfer names its status). */
