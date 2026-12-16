@@ -94,7 +94,7 @@ jobs:
           # any leftover from a prior run so re-runs and the bind-mounted local
           # tree both work.
           rm -rf T3code
-          git clone --depth 1 --branch v0.1.13 https://github.com/pingdotgg/t3code.git T3code
+          git clone --depth 1 --branch v0.1.16 https://github.com/pingdotgg/t3code.git T3code
 
       - name: Build AppImage
         env:
